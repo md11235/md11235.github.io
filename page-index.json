@@ -1,21 +1,28 @@
 {
   "schema": 1,
   "source": "git-last-commit",
-  "generated_at": "2026-12-27T01:46:58.859227+00:00",
+  "generated_at": "2026-12-27T03:27:51.487330+00:00",
   "count": 77,
   "pages": [
     {
       "title": "Observing Bash Internals",
       "url": "/observing-bash-internals/",
       "path": "observing-bash-internals/index.html",
-      "updated_at": "2026-12-27T01:46:46Z",
+      "updated_at": "2026-12-27T03:27:39Z",
       "category": "Linux / Systems"
     },
     {
       "title": "EP002 · Here-Document 与 Here-String：Bash 如何把文本喂给标准输入？ | Observing Bash Internals",
       "url": "/observing-bash-internals/ep002.html",
       "path": "observing-bash-internals/ep002.html",
-      "updated_at": "2026-12-27T01:46:46Z",
+      "updated_at": "2026-12-27T03:27:39Z",
+      "category": "Linux / Systems"
+    },
+    {
+      "title": "EP001 · Bash进程替换之为什么 cat 持有同一管道的两个文件描述符？ | Observing Bash Internals",
+      "url": "/observing-bash-internals/ep001.html",
+      "path": "observing-bash-internals/ep001.html",
+      "updated_at": "2026-12-27T03:27:39Z",
       "category": "Linux / Systems"
     },
     {
@@ -23,13 +30,6 @@
       "url": "/observing-bash-internals/TODO.html",
       "path": "observing-bash-internals/TODO.md",
       "updated_at": "2026-12-27T01:46:46Z",
-      "category": "Linux / Systems"
-    },
-    {
-      "title": "EP001 · Bash进程替换之为什么 cat 持有同一管道的两个文件描述符？ | Observing Bash Internals",
-      "url": "/observing-bash-internals/ep001.html",
-      "path": "observing-bash-internals/ep001.html",
-      "updated_at": "2026-11-27T11:09:30+08:00",
       "category": "Linux / Systems"
     },
     {
