@@ -1,14 +1,28 @@
 {
   "schema": 1,
   "source": "git-last-commit",
-  "generated_at": "2026-11-27T03:09:46.132751+00:00",
-  "count": 75,
+  "generated_at": "2026-12-27T01:46:58.859227+00:00",
+  "count": 77,
   "pages": [
     {
       "title": "Observing Bash Internals",
       "url": "/observing-bash-internals/",
       "path": "observing-bash-internals/index.html",
-      "updated_at": "2026-11-27T11:09:32+08:00",
+      "updated_at": "2026-12-27T01:46:46Z",
+      "category": "Linux / Systems"
+    },
+    {
+      "title": "EP002 · Here-Document 与 Here-String：Bash 如何把文本喂给标准输入？ | Observing Bash Internals",
+      "url": "/observing-bash-internals/ep002.html",
+      "path": "observing-bash-internals/ep002.html",
+      "updated_at": "2026-12-27T01:46:46Z",
+      "category": "Linux / Systems"
+    },
+    {
+      "title": "Observing Bash Internals · 系列选题规划 (TODO)",
+      "url": "/observing-bash-internals/TODO.html",
+      "path": "observing-bash-internals/TODO.md",
+      "updated_at": "2026-12-27T01:46:46Z",
       "category": "Linux / Systems"
     },
     {
