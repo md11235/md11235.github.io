@@ -1,14 +1,28 @@
 {
   "schema": 1,
   "source": "git-last-commit",
-  "generated_at": "2026-12-27T03:27:51.487330+00:00",
-  "count": 77,
+  "generated_at": "2026-12-27T09:07:05.238591+00:00",
+  "count": 78,
   "pages": [
     {
       "title": "Observing Bash Internals",
       "url": "/observing-bash-internals/",
       "path": "observing-bash-internals/index.html",
-      "updated_at": "2026-12-27T03:27:39Z",
+      "updated_at": "2026-12-27T09:06:52Z",
+      "category": "Linux / Systems"
+    },
+    {
+      "title": "EP003 · 重定向的求值顺序：为什么 >out 2>&1 和 2>&1 >out 截然不同？ | Observing Bash Internals",
+      "url": "/observing-bash-internals/ep003.html",
+      "path": "observing-bash-internals/ep003.html",
+      "updated_at": "2026-12-27T09:06:52Z",
+      "category": "Linux / Systems"
+    },
+    {
+      "title": "Observing Bash Internals · 系列选题规划 (TODO)",
+      "url": "/observing-bash-internals/TODO.html",
+      "path": "observing-bash-internals/TODO.md",
+      "updated_at": "2026-12-27T09:06:52Z",
       "category": "Linux / Systems"
     },
     {
@@ -23,13 +37,6 @@
       "url": "/observing-bash-internals/ep001.html",
       "path": "observing-bash-internals/ep001.html",
       "updated_at": "2026-12-27T03:27:39Z",
-      "category": "Linux / Systems"
-    },
-    {
-      "title": "Observing Bash Internals · 系列选题规划 (TODO)",
-      "url": "/observing-bash-internals/TODO.html",
-      "path": "observing-bash-internals/TODO.md",
-      "updated_at": "2026-12-27T01:46:46Z",
       "category": "Linux / Systems"
     },
     {
