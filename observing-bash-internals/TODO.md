@@ -8,10 +8,10 @@
   - 关键词：进程替换 `<(...)`、`/dev/fd/63`、文件描述符继承、打开文件描述（open file description）、匿名管道
 - [x] **EP002** · Here-Document (`<<EOF`) 与 Here-String (`<<<`)：Bash 如何把文本喂给标准输入？ (`ep002.html`)
   - 关键词：`pipe2`、`/tmp/sh-thd.*` 临时文件与立即 `unlink`、匿名管道阈值（Bash 5.1+）、`dup2` 到 fd 0
+- [x] **EP003** · 重定向的求值顺序：为什么 `>out 2>&1` 和 `2>&1 >out` 结果截然不同？ (`ep003.html`)
+  - 关键词：从左到右解析、`dup2(fd, 1)` 与 `dup2(1, 2)`、文件描述符表指针复制
 
 ## 选题池 (Backlog)
-- [ ] **EP003** · 重定向的求值顺序：为什么 `>out 2>&1` 和 `2>&1 >out` 结果截然不同？
-  - 关键词：从左到右解析、`dup2(fd, 1)` 与 `dup2(1, 2)`、文件描述符表指针复制
 - [ ] **EP004** · 管道与子 Shell：为什么 `echo hello | read var` 之后 `$var` 还是空的？
   - 关键词：`fork`、管道两端进程模型、`lastpipe` 选项、`shopt -s lastpipe`
 - [ ] **EP005** · `exec` 的双重身份：替换当前进程映像 vs 修改当前 Shell 的文件描述符
