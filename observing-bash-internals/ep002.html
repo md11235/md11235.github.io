@@ -1,0 +1,67 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EP002 · Here-Document 与 Here-String：Bash 如何把文本喂给标准输入？ | Observing Bash Internals</title><style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,"Noto Sans SC",sans-serif}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 90% 0,#173448,#0a101b 50%,#070b13);color:#ebf1f9;line-height:1.85}main{max-width:940px;padding:38px 22px 90px;margin:auto}nav{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}a{color:#7de8c7;text-underline-offset:4px}a:hover{color:white}.tag{color:#73ecca;letter-spacing:.17em;font-size:.77rem;font-weight:700;margin-top:60px}h1{font-size:clamp(2.3rem,6vw,4.2rem);line-height:1.23;margin:16px 0;letter-spacing:-.05em}h1 em{font-style:normal;color:#7de8c7}h2{color:#8fe9d0;line-height:1.3;margin-top:65px;font-size:1.65rem}h3{margin-top:30px}p,li{color:#cbd7e8}.lead{font-size:1.13rem;color:#b5c6d9}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:32px 0}.metric{padding:17px;background:#132338;border:1px solid #2a465b;border-radius:14px}.metric small{display:block;color:#9cacc4;font-size:.78rem}.metric b{display:block;color:#a1f6dd;font-size:1.6rem}.warn{border-left:4px solid #efc381;background:#28231d;padding:12px 18px}.warn p{margin:0;color:#f0dfbc}code{font-family:ui-monospace,Consolas,monospace}code:not(pre code){background:#1a2c41;border-radius:4px;padding:2px 5px;color:#b1ffdc}pre{overflow:auto;border-radius:14px;background:#101c2d;border:1px solid #2a4159;padding:18px;font-size:.91rem;line-height:1.65}.diagram{display:grid;grid-template-columns:1fr 5fr 1fr;gap:6px;margin:26px 0}.diagram div{border:1px solid #4b687a;border-radius:9px;background:#63e3ba;padding:13px 4px;text-align:center;color:#081b26;font-weight:700}.diagram div:nth-child(2){background:#182d42;color:#a9c3d4;border-style:dashed}table{border-collapse:collapse;width:100%}th,td{padding:12px 8px;border-bottom:1px solid #35485d;text-align:left}th{color:#a4f8da}footer{margin-top:70px;border-top:1px solid #32455a;padding-top:22px;color:#a5b6c9}@media(max-width:650px){.metrics{grid-template-columns:repeat(2,1fr)}h2{margin-top:45px}.diagram{font-size:.75rem}}
+.table-scroll{overflow-x:auto}.table-scroll table{min-width:420px}</style></head><body><main><nav><a href="./">← 专题首页</a><a href="../">网站首页</a></nav><div class="tag">OBSERVING BASH INTERNALS / EP002 / HERE-DOCUMENT &amp; HERE-STRING</div><h1>Here-Document 与 Here-String：<br><em>Bash 如何把文本喂给标准输入？</em></h1><p class="lead">没有显式创建管道，也没有写磁盘文件，<code>&lt;&lt;EOF</code> 和 <code>&lt;&lt;&lt;</code> 背后究竟发生了什么？</p><p>2026-12-27 发布 · Bash 内部机制观察</p><h2>01 · 两种内联输入语法</h2>
+<p>在日常脚本中，我们经常用 Here-Document（<code>&lt;&lt;EOF</code>）或 Here-String（<code>&lt;&lt;&lt;</code>）直接把一段文本送进命令的标准输入：</p>
+<pre><code>cat &lt;&lt;EOF
+hello
+world
+EOF
+
+cat &lt;&lt;&lt; "hello world"</code></pre>
+<p>它们看起来像是 Bash 直接把内存里的字符串“塞”进了 <code>cat</code> 的 <code>fd 0</code>。但 Linux 内核的 <code>read(0, ...)</code> 只能从文件描述符读取字节，不能直接读取父进程的用户态内存。</p>
+<p>那么，Bash 究竟为 <code>fd 0</code> 准备了什么内核对象？是匿名管道，还是临时文件？</p>
+
+<h2>02 · 让标准输入停留在可观察状态</h2>
+<p>和 EP001 一样，把 <code>cat</code> 换成不会立刻退出的命令（例如 <code>sleep 10000</code>），就能直接查看 <code>/proc/&lt;pid&gt;/fd/0</code> 指向什么：</p>
+<pre><code>sleep 10000 &lt;&lt;&lt; "hello" &amp;
+pid=$!
+ls -l "/proc/$pid/fd/0"
+kill "$pid"</code></pre>
+<p>执行后会发现，不同数据大小、不同 Bash 版本下，<code>fd 0</code> 的目标可能完全不同：</p>
+<ul>
+<li>在 <strong>Bash 5.1+</strong> 中，短文本通常会看到：<code>0 -&gt; pipe:[...]</code></li>
+<li>当文本超过管道缓冲区阈值（或使用较早版本的 Bash）时，会看到：<code>0 -&gt; /tmp/sh-thd.XXXXXX (deleted)</code></li>
+</ul>
+<div class="metrics"><div class="metric"><small>短文本（Bash 5.1+）</small><b>pipe</b></div><div class="metric"><small>大文本 / 旧版 Bash</small><b>/tmp 文件</b></div><div class="metric"><small>目标描述符</small><b>fd 0</b></div><div class="metric"><small>临时文件状态</small><b>deleted</b></div></div>
+
+<h2>03 · 为什么临时文件显示为 (deleted)？</h2>
+<p>当 Bash 选择临时文件方案时，它会在创建并写入内容后，<strong>在子进程执行目标命令之前就调用 <code>unlink</code></strong>：</p>
+<pre><code>openat(AT_FDCWD, "/tmp/sh-thd.a1B2c3", O_RDWR|O_CREAT|O_EXCL, 0600) = 3
+write(3, "hello\n", 6) = 6
+openat(AT_FDCWD, "/tmp/sh-thd.a1B2c3", O_RDONLY) = 4
+unlink("/tmp/sh-thd.a1B2c3") = 0
+close(3) = 0
+dup2(4, 0) = 0
+close(4) = 0</code></pre>
+<div class="diagram"><div>Bash<br>写入并 unlink</div><div>已删除的 inode<br>目录项已移除，引用计数仍为 1</div><div>目标命令<br>从 fd 0 读取</div></div>
+<p>这种“先打开、再 <code>unlink</code>”的经典技巧保证了两点：</p>
+<ol>
+<li>只要目标命令还持有 <code>fd 0</code>，内核就不会回收该文件的 inode 和数据块，命令可以正常 <code>read</code> 甚至 <code>lseek</code>。</li>
+<li>一旦命令退出（或被 <code>SIGKILL</code> 强杀），最后一个引用关闭，内核自动释放磁盘/tmpfs 空间，不会在 <code>/tmp</code> 留下垃圾文件。</li>
+</ol>
+
+<h2>04 · Bash 5.1+ 为什么要改成管道？</h2>
+<p>每次执行 <code>&lt;&lt;&lt; "ok"</code> 都要在 <code>/tmp</code> 创建再删除文件，不仅有文件系统元数据开销，在只读根文件系统或没有 <code>/tmp</code> 写权限的容器环境里还可能直接失败。</p>
+<p>因此，从 Bash 5.1 开始，当展开后的文本长度小于等于系统管道缓冲区大小（Linux 上通常为 64 KiB，即 <code>PIPE_BUF</code> / 管道默认容量）时，Bash 直接创建一对匿名管道：</p>
+<pre><code>pipe2([3, 4], 0) = 0
+write(4, "hello\n", 6) = 6
+close(4) = 0
+dup2(3, 0) = 0
+close(3) = 0</code></pre>
+<p>Bash 把全部文本一次性 <code>write</code> 进写端 <code>fd 4</code>，然后立刻关闭写端，把读端 <code>fd 3</code> 复制到 <code>fd 0</code>。由于数据量不超过管道容量，<code>write</code> 不会阻塞，也不需要额外的写进程。</p>
+<div class="warn"><p>注意：如果文本超过管道容量，一次性 <code>write</code> 会阻塞死锁，因此 Bash 会自动回退到 <code>/tmp/sh-thd.*</code> 临时文件方案。</p></div>
+
+<h2>05 · 用 strace 亲自验证阈值切换</h2>
+<p>可以用 <code>python3</code> 生成不同长度的字符串，观察 Bash 何时从 <code>pipe2</code> 切换到临时文件：</p>
+<pre><code># 1) 短文本：观察 pipe2
+strace -e trace=pipe,pipe2,openat,unlink,dup2 \
+  bash -c 'cat &lt;&lt;&lt; "hello" &gt;/dev/null'
+
+# 2) 超过 64 KiB 的文本：观察 /tmp/sh-thd.*
+strace -e trace=pipe,pipe2,openat,unlink,dup2 \
+  bash -c 's=$(printf "%*s" 70000 ""); cat &lt;&lt;&lt; "$s" &gt;/dev/null'</code></pre>
+<div class="table-scroll"><table><thead><tr><th>场景</th><th>内核机制</th><th>是否支持 <code>lseek</code></th></tr></thead><tbody><tr><td>短文本（Bash 5.1+）</td><td>匿名管道 <code>pipe2</code></td><td>否（<code>ESPIPE</code>）</td></tr><tr><td>大文本（&gt; 管道容量）</td><td><code>/tmp/sh-thd.*</code> + <code>unlink</code></td><td>是</td></tr><tr><td>Bash 5.0 及更早版本</td><td>始终使用 <code>/tmp/sh-thd.*</code></td><td>是</td></tr></tbody></table></div>
+
+<h2>06 · 从现象到本质</h2>
+<p><code>&lt;&lt;EOF</code> 和 <code>&lt;&lt;&lt;</code> 并不是什么神秘的“内存重定向”，而是 Bash 根据数据规模和内核能力在<strong>匿名管道</strong>与<strong>已 unlink 的临时文件</strong>之间做的工程权衡：小数据用管道省去文件系统开销，大数据用临时文件避免单进程写管道死锁。</p>
+<footer><a href="./">← 返回 Observing Bash Internals</a><p>从实验现象到系统原理 · 可复现观察 · Bash 与 Linux 内核</p></footer></main></body></html>
