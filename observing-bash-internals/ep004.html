@@ -1,0 +1,165 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EP004 · 管道与子 Shell：为什么 echo hello | read var 之后 $var 还是空的？ | Observing Bash Internals</title><script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1276898543052062" crossorigin="anonymous"></script><style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,"Noto Sans SC",sans-serif}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 90% 0,#173448,#0a101b 50%,#070b13);color:#ebf1f9;line-height:1.85}main{max-width:940px;padding:38px 22px 90px;margin:auto}nav{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}a{color:#7de8c7;text-underline-offset:4px}a:hover{color:white}.tag{color:#73ecca;letter-spacing:.17em;font-size:.77rem;font-weight:700;margin-top:60px}h1{font-size:clamp(2.3rem,6vw,4.2rem);line-height:1.23;margin:16px 0;letter-spacing:-.05em}h1 em{font-style:normal;color:#7de8c7}h2{color:#8fe9d0;line-height:1.3;margin-top:65px;font-size:1.65rem}h3{margin-top:30px}p,li{color:#cbd7e8}.lead{font-size:1.13rem;color:#b5c6d9}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:32px 0}.metric{padding:17px;background:#132338;border:1px solid #2a465b;border-radius:14px}.metric small{display:block;color:#9cacc4;font-size:.78rem}.metric b{display:block;color:#a1f6dd;font-size:1.6rem}.warn{border-left:4px solid #efc381;background:#28231d;padding:12px 18px}.warn p{margin:0;color:#f0dfbc}code{font-family:ui-monospace,Consolas,monospace}code:not(pre code){background:#1a2c41;border-radius:4px;padding:2px 5px;color:#b1ffdc}pre{overflow:auto;border-radius:14px;background:#101c2d;border:1px solid #2a4159;padding:18px;font-size:.91rem;line-height:1.65}.diagram{display:grid;grid-template-columns:1fr 5fr 1fr;gap:6px;margin:26px 0}.diagram div{border:1px solid #4b687a;border-radius:9px;background:#63e3ba;padding:13px 4px;text-align:center;color:#081b26;font-weight:700}.diagram div:nth-child(2){background:#182d42;color:#a9c3d4;border-style:dashed}table{border-collapse:collapse;width:100%}th,td{padding:12px 8px;border-bottom:1px solid #35485d;text-align:left}th{color:#a4f8da}footer{margin-top:70px;border-top:1px solid #32455a;padding-top:22px;color:#a5b6c9}@media(max-width:650px){.metrics{grid-template-columns:repeat(2,1fr)}h2{margin-top:45px}.diagram{font-size:.75rem}}
+.table-scroll{overflow-x:auto}.table-scroll table{min-width:420px}.concept{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:24px 0}.concept div{border:1px solid #2a465b;border-radius:12px;padding:16px;background:#132338;text-align:center}.concept b{color:#a1f6dd}.concept .shared{grid-column:1/-1;border-style:dashed}.concept small{color:#a9b9d0;display:block}</style></head><body><main><nav><a href="./">← 专题首页</a><a href="../">网站首页</a></nav><div class="tag">OBSERVING BASH INTERNALS / EP004 / PIPELINE AND SUBSHELL</div><h1>管道与子 Shell：<br><em>为什么 echo hello | read var 之后 $var 还是空的？</em></h1><p class="lead">“变量赋值明明成功执行了，为什么管道一结束就无影无踪？”——深入 Linux 进程复制、虚拟地址空间隔离与 Bash 管道执行模型。</p><p>2026-12-28 发布 · Bash 内部机制观察</p><h2>01 · 经典的初学者陷阱：消失的变量</h2>
+<p>在编写 Bash 脚本时，每一个开发者几乎都经历过下面这桩“灵异事件”：</p>
+<pre><code>echo "hello" | read var
+echo "var: [$var]"
+# 预期输出：var: [hello]
+# 实际输出：var: []</code></pre>
+<p>不仅是单条 <code>read</code> 命令，在更常见的循环累计场景中，这个问题造成的隐蔽 Bug 更是数不胜数：</p>
+<pre><code>total=0
+printf "10\n20\n30\n" | while read num; do
+    total=$((total + num))
+done
+echo "Total sum: $total"
+# 输出居然还是：Total sum: 0！</code></pre>
+<p>在很多人的直觉模型中，管道符 <code>|</code> 仅仅是“把左边命令的标准输出接驳到右边命令的标准输入”的数据通道。既然 <code>read</code> 是 Shell 内建命令（Builtin），为什么它在读入数据并赋予变量后，变量的值完全没有保留在当前脚本中？</p>
+
+<h2>02 · 核心原理：管道各端进程模型与虚拟地址空间隔离</h2>
+<p>根本原因在于：<strong>在默认情况下，Bash 会为管道中的每一个命令（包括内建命令与函数）分别派生（<code>fork</code>）一个独立的子 Shell 进程来执行。</strong></p>
+<p>这涉及操作系统内核对进程的核心定义——<strong>虚拟内存隔离（Virtual Memory Address Space Isolation）</strong>：</p>
+<ol>
+<li><strong>进程创建（Fork）：</strong>当父进程调用 <code>fork()</code> 或 <code>clone()</code> 时，内核为子进程分配一套全新的页表，并拷贝父进程当前的执行上下文（采用写时复制 Copy-on-Write 机制）。</li>
+<li><strong>变量作用域局限在子进程内存：</strong><code>read var</code> 或者循环内的 <code>total=$((total + num))</code> 确实成功执行了，但它们修改的只是<strong>该子进程自己的局部进程内存</strong>。</li>
+<li><strong>进程消亡与内存回收：</strong>管道数据传输完毕后，右侧的子 Shell 执行完毕退出（调用 <code>exit_group()</code>）。内核瞬间注销并回收该子进程的整个虚拟地址空间。</li>
+<li><strong>父进程毫不知情：</strong>负责运行外层脚本的主进程自始至终都在等待子进程执行结束，它的内存空间里的 <code>var</code> 从未被写入过，因此依旧是空值（或初始值）。</li>
+</ol>
+<div class="concept"><div><b>主 Shell 进程（父进程）</b><small>PID A / 地址空间 A</small>var = ""<br><b style="color:#7de8c7">内存从未被修改</b></div><div><b>管道右侧子 Shell（子进程）</b><small>PID B / 地址空间 B (COW)</small>read var → var = "hello"<br><b style="color:#efc381">进程退出后地址空间直接销毁！</b></div></div>
+
+<h2>03 · 实验验证：用 $$ 与 BASHPID 戳穿伪装</h2>
+<p>很多开发者尝试用 <code>echo $$</code> 去验证进程 ID，结果发现无论在管道左边、右边还是管道外部，<code>$$</code> 的输出永远一模一样！这导致不少人误以为它们在同一个进程里。</p>
+<p><strong>注意：这是一个巨大的误区。</strong>根据 POSIX 规范，特殊参数 <code>$$</code> 始终展开为<strong>调用此脚本的主 Shell（顶层进程）的 PID</strong>，即使在子 Shell 中也保持固定不变。</p>
+<p>为了探查真正的内核进程 PID，Bash 专门提供了内置变量 <code>$BASHPID</code>。让我们在管道各阶段打印两个变量一探究竟：</p>
+<pre><code>bash -c '
+echo "Main Shell:   PID=$$ BASHPID=$BASHPID"
+echo "hello" | {
+    read var
+    echo "In Pipeline:  PID=$$ BASHPID=$BASHPID var=[$var]"
+}
+echo "After Pipe:   PID=$$ BASHPID=$BASHPID var=[$var]"
+'</code></pre>
+<p>在 Linux 终端实测输出：</p>
+<pre><code>Main Shell:   PID=5274 BASHPID=5274
+In Pipeline:  PID=5274 BASHPID=5284 var=[hello]
+After Pipe:   PID=5274 BASHPID=5274 var=[]</code></pre>
+<p>真相大白：</p>
+<ul>
+<li><code>$$</code> 始终显示为 <code>5274</code>，迷惑了我们的眼睛；</li>
+<li>但 <code>$BASHPID</code> 清楚地显示，进入管道内部后，当前进程 PID 瞬间变成了 <strong><code>5284</code></strong>！</li>
+<li>在 PID 5284 内部，<code>$var</code> 的确被正确赋值为 <code>hello</code>；</li>
+<li>一旦管道执行完毕退回外层，进程又回到了 PID 5274，而 5274 的 <code>$var</code> 从未被赋值！</li>
+</ul>
+<div class="metrics"><div class="metric"><small>主 Shell BASHPID</small><b>5274</b></div><div class="metric"><small>管道右侧 BASHPID</small><b>5284</b></div><div class="metric"><small>内存空间关系</small><b>完全隔离</b></div><div class="metric"><small>管道结束后 $var</small><b>空值</b></div></div>
+
+<h2>04 · 用 strace 亲眼见证内核 clone 调用</h2>
+<p>我们使用 <code>strace</code> 跟踪进程派生相关的系统调用，观察 Bash 在遇到 <code>echo hello | read var</code> 时究竟向内核索取了什么：</p>
+<pre><code>strace -f -e trace=clone,clone3,fork,pipe,pipe2,execve -- \
+  bash -c 'echo hello | read var'</code></pre>
+<p>Linux 环境下的实测追踪记录：</p>
+<pre><code>execve("/usr/bin/bash", ["bash", "-c", "echo hello | read var"], ...) = 0
+pipe2([3, 4], 0)                        = 0
+clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, ...) = 5813
+[pid  5812] clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, ...) = 5814
+[pid  5813] +++ exited with 0 +++
+[pid  5814] +++ exited with 0 +++
+--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=5813, ...} ---
++++ exited with 0 +++</code></pre>
+<p>内核调用序列非常清晰直观：</p>
+<ol>
+<li>主进程（PID 5812）调用 <code>pipe2([3, 4], 0)</code> 创建管道；</li>
+<li>主进程调用 <code>clone()</code> 创建子进程 <strong>5813</strong>（负责执行管道左端的 <code>echo hello</code>）；</li>
+<li>主进程再次调用 <code>clone()</code> 创建子进程 <strong>5814</strong>（负责执行管道右端的 <code>read var</code>）；</li>
+<li>两个子进程各自退出，主进程接收 <code>SIGCHLD</code> 信号回收子进程后结束。</li>
+</ol>
+<p>从系统级视角来看，没有任何一个字节的进程内存能够在子进程与父进程之间反向同步。</p>
+
+<h2>05 · 解法一：Bash 的秘密武器 shopt -s lastpipe</h2>
+<p>针对这一痛点，Bash 4.2 引入了一项强大的选项：<code>lastpipe</code>。</p>
+<p>它的语义非常明确：<strong>如果开启 <code>lastpipe</code>，且作业控制（Job Control）处于未激活状态，Bash 将直接在当前 Shell 进程中运行管道的最后一个命令，而不再为其 fork 子进程！</strong></p>
+<pre><code>bash -c '
+shopt -s lastpipe
+echo "hello" | read var
+echo "var: [$var]"
+'
+# 实测输出：
+# var: [hello]</code></pre>
+<p>同样再看累计求值的例子：</p>
+<pre><code>bash -c '
+shopt -s lastpipe
+total=0
+printf "10\n20\n30\n" | while read num; do
+    total=$((total + num))
+done
+echo "Total sum: $total"
+'
+# 输出：Total sum: 60</code></pre>
+
+<h3>为什么默认不开启？为什么需要作业控制未激活？</h3>
+<p>很多同学在终端交互式 Shell 中敲入 <code>shopt -s lastpipe</code>，却沮丧地发现 <code>echo hello | read var</code> 依旧无效。这是为什么？</p>
+<p>查看 Bash 官方手册对 <code>lastpipe</code> 的说明：</p>
+<blockquote><p><strong>lastpipe:</strong> If set, and <strong>job control is not active</strong>, the shell runs the last command of a pipeline not executed in the background in the current shell environment.</p></blockquote>
+<p>在交互式终端里，为了支持任务管理（例如 <code>Ctrl+Z</code> 挂起、<code>jobs</code>、<code>fg</code>、<code>bg</code>），Shell 默认开启了作业控制（即 <code>set -m</code>）。内核要求每一个作业处于独立的前台进程组（Process Group）。如果把当前交互式 Shell 进程直接塞进前台管道作为末端，用户一旦按 <code>Ctrl+Z</code> 挂起整个作业组，就会连同主 Shell 一起被内核挂起，导致终端当场卡死！</p>
+<p>因此在非交互式脚本中，作业控制默认是关闭的，<code>shopt -s lastpipe</code> 能够直接生效；而如果在交互式环境中测试，必须先显式关闭作业控制：</p>
+<pre><code>set +m               # 关闭作业控制
+shopt -s lastpipe     # 开启 lastpipe
+echo hello | read var
+echo "var: $var"      # 成功输出 hello！</code></pre>
+
+<h3>开启 lastpipe 后的 strace 对比</h3>
+<p>让我们看看开启 <code>lastpipe</code> 后的系统调用轨迹：</p>
+<pre><code>strace -f -e trace=clone,clone3,fork,pipe,pipe2 \
+  bash -c 'shopt -s lastpipe; echo hello | read var'</code></pre>
+<pre><code>pipe2([3, 4], 0)                        = 0
+clone(..., child_tidptr=0x7f366c557a10) = 6343
+[pid  6343] +++ exited with 0 +++
+--- SIGCHLD {si_signo=SIGCHLD, ...} ---
++++ exited with 0 +++</code></pre>
+<p>原本的两次 <code>clone</code> 锐减为<strong>仅仅一次</strong>！右端的 <code>read var</code> 完全在主进程内原地执行，内存直接就地写入，既消除了变量丢失的问题，又节省了一次创建进程的系统开销。</p>
+
+<h2>06 · 解法二至四：经典可靠的替代方案</h2>
+<p>虽然 <code>lastpipe</code> 优雅，但在编写需要跨平台、兼容旧版 Bash 或兼容 POSIX <code>/bin/sh</code> 的脚本时，以下几种方案更加通用：</p>
+
+<h3>方案 A：输入重定向结合进程替换（推荐）</h3>
+<p>如果使用支持 <code>&lt;(...)</code> 的 Shell（Bash/Zsh），可以颠倒数据的供给方向：</p>
+<pre><code>while read -r line; do
+    total=$((total + line))
+done &lt; &lt;(printf "10\n20\n30\n")
+
+echo "Total: $total" # 正确输出 60</code></pre>
+<p><strong>内核原理：</strong>正如在 EP001 中所分析的，<code>&lt;(...)</code> 在后台作为子进程生成数据并接入匿名管道，而主 <code>while</code> 循环保留在当前主进程执行，标准输入（<code>fd 0</code>）被重定向到该管道，因此所有变量赋值都在主进程内存中完成。</p>
+
+<h3>方案 B：Here-String 或 Here-Document</h3>
+<p>如果数据源已经在变量中或容易一次性展开，直接使用我们在 EP002 中介绍的 Here-String：</p>
+<pre><code>read -r var &lt;&lt;&lt; "hello"
+echo "var: $var" # 输出 hello</code></pre>
+
+<h3>方案 C：在管道右侧包裹复合命令块（Block Scope）</h3>
+<p>如果不需要在管道结束后继续访问该变量，仅仅需要在读取之后执行一连串操作，直接用花括号 <code>{ ... }</code> 把后续逻辑圈定在同一个子 Shell 内部：</p>
+<pre><code>printf "10\n20\n30\n" | {
+    total=0
+    while read -r num; do
+        total=$((total + num))
+    done
+    echo "Subshell total: $total" # 在子 Shell 内部访问完全正常
+}</code></pre>
+
+<h3>方案 D：命令替换</h3>
+<p>如果只是单行简单的文本获取，直接使用 <code>$(...)</code> 捕获标准输出赋值：</p>
+<pre><code>var=$(echo "hello")</code></pre>
+
+<h2>07 · 各主流 Shell 的管道行为矩阵</h2>
+<p>各个主流 Shell 在对待“管道末端是否 fork”这一问题上，有着不同的设计权衡：</p>
+<div class="table-scroll"><table><thead><tr><th>Shell</th><th>末端命令默认行为</th><th>是否支持在当前进程执行</th><th>说明</th></tr></thead><tbody><tr><td><strong>Bash</strong>（默认）</td><td>子 Shell（派生进程）</td><td>否（变量修改丢弃）</td><td>历史兼容性优先，两端对称 fork</td></tr><tr><td><strong>Bash</strong>（<code>lastpipe</code>）</td><td>当前 Shell（主进程）</td><td><strong>是</strong>（保留变量）</td><td>需满足作业控制未开启（非交互脚本默认满足）</td></tr><tr><td><strong>Zsh</strong></td><td>当前 Shell（主进程）</td><td><strong>默认即是</strong></td><td>开箱即用，<code>echo hello | read var</code> 默认即可输出 hello</td></tr><tr><td><strong>Ksh (ksh93)</strong></td><td>当前 Shell（主进程）</td><td><strong>默认即是</strong></td><td>KornShell 最早确立的现代化管道模型</td></tr><tr><td><strong>Dash (/bin/sh)</strong></td><td>子 Shell（派生进程）</td><td>否</td><td>严格遵循轻量化原则，所有管道段均由子进程承载</td></tr></tbody></table></div>
+<p>POSIX 规范在这一点上刻意保持了灵活性（IEEE Std 1003.1）：</p>
+<blockquote><p>“...each command of a multi-command pipeline is in a subshell environment; as an extension, however, any or all commands in a pipeline may be executed in the current environment.”</p></blockquote>
+<p>也就是说，无论是 Bash 默认的全子进程模型，还是 Zsh/Ksh 的当前进程模型，都完全符合 POSIX 规范。</p>
+
+<h2>08 · 从现象到本质：进程边界与状态可变性</h2>
+<p>一条小小的 <code>echo hello | read var</code>，完整映射出了 Unix 哲学的底层法则：</p>
+<ul>
+<li><strong>管道传递的是字节流，隔断的是内存空间：</strong>UNIX 管道通过文件描述符与环形缓冲区传输数据，在两个进程之间筑起一道天然的地址安全防火墙。</li>
+<li><strong>子进程不能逆向污染父进程：</strong>操作系统严格保证了父子进程之间的内存隔离性，除非显式采用共享内存（<code>shmget</code>/<code>mmap</code>）或进程间通信（IPC）。</li>
+<li><strong>知晓执行环境的上下文：</strong>在 Bash 中编写循环与管道时，永远心中有数：哪一部分代码是在当前 Shell 跑，哪一部分代码是在子 Shell 跑。</li>
+</ul>
+<div class="warn"><p><strong>课后思考：</strong>如果开启了 <code>shopt -s lastpipe</code>，执行 <code>read a | read b</code>，然后再 <code>echo "a=[$a] b=[$b]"</code>，变量 <code>a</code> 和 <code>b</code> 的值分别会是什么？为什么只有其中一个生效？动手用 <code>$BASHPID</code> 验证一下吧！</p></div>
+<footer><a href="./">← 返回 Observing Bash Internals</a><p>从实验现象到系统原理 · 可复现观察 · Bash 与 Linux 内核</p></footer></main></body></html>

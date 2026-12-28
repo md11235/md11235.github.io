@@ -10,10 +10,10 @@
   - 关键词：`pipe2`、`/tmp/sh-thd.*` 临时文件与立即 `unlink`、匿名管道阈值（Bash 5.1+）、`dup2` 到 fd 0
 - [x] **EP003** · 重定向的求值顺序：为什么 `>out 2>&1` 和 `2>&1 >out` 结果截然不同？ (`ep003.html`)
   - 关键词：从左到右解析、`dup2(fd, 1)` 与 `dup2(1, 2)`、文件描述符表指针复制
+- [x] **EP004** · 管道与子 Shell：为什么 `echo hello | read var` 之后 `$var` 还是空的？ (`ep004.html`)
+  - 关键词：`fork`、管道两端进程模型、`lastpipe` 选项、`shopt -s lastpipe`
 
 ## 选题池 (Backlog)
-- [ ] **EP004** · 管道与子 Shell：为什么 `echo hello | read var` 之后 `$var` 还是空的？
-  - 关键词：`fork`、管道两端进程模型、`lastpipe` 选项、`shopt -s lastpipe`
 - [ ] **EP005** · `exec` 的双重身份：替换当前进程映像 vs 修改当前 Shell 的文件描述符
   - 关键词：`execve`、无命令参数时的 `exec 3>file`、持久重定向与关闭描述符 `exec 3>&-`
 - [ ] **EP006** · 后台任务 `&`、`nohup` 与 `SIGHUP`：终端关闭时后台进程为什么会死（或活着）？
