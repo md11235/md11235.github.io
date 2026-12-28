@@ -1,27 +1,34 @@
 {
   "schema": 1,
   "source": "git-last-commit",
-  "generated_at": "2026-12-28T09:07:14.111206+00:00",
-  "count": 78,
+  "generated_at": "2026-12-28T09:08:06.972326+00:00",
+  "count": 79,
   "pages": [
     {
       "title": "Observing Bash Internals",
       "url": "/observing-bash-internals/",
       "path": "observing-bash-internals/index.html",
-      "updated_at": "2026-12-27T09:06:52Z",
+      "updated_at": "2026-12-28T17:07:53+08:00",
       "category": "Linux / Systems"
     },
     {
-      "title": "EP003 · 重定向的求值顺序：为什么 >out 2>&1 和 2>&1 >out 截然不同？ | Observing Bash Internals",
-      "url": "/observing-bash-internals/ep003.html",
-      "path": "observing-bash-internals/ep003.html",
-      "updated_at": "2026-12-27T09:06:52Z",
+      "title": "EP004 · 管道与子 Shell：为什么 echo hello | read var 之后 $var 还是空的？ | Observing Bash Internals",
+      "url": "/observing-bash-internals/ep004.html",
+      "path": "observing-bash-internals/ep004.html",
+      "updated_at": "2026-12-28T17:07:53+08:00",
       "category": "Linux / Systems"
     },
     {
       "title": "Observing Bash Internals · 系列选题规划 (TODO)",
       "url": "/observing-bash-internals/TODO.html",
       "path": "observing-bash-internals/TODO.md",
+      "updated_at": "2026-12-28T17:07:53+08:00",
+      "category": "Linux / Systems"
+    },
+    {
+      "title": "EP003 · 重定向的求值顺序：为什么 >out 2>&1 和 2>&1 >out 截然不同？ | Observing Bash Internals",
+      "url": "/observing-bash-internals/ep003.html",
+      "path": "observing-bash-internals/ep003.html",
       "updated_at": "2026-12-27T09:06:52Z",
       "category": "Linux / Systems"
     },
