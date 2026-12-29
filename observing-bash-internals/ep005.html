@@ -1,0 +1,210 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EP005 · exec 的双重身份：替换当前进程映像 vs 修改当前 Shell 的文件描述符 | Observing Bash Internals</title><script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1276898543052062" crossorigin="anonymous"></script><style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,"Noto Sans SC",sans-serif}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 90% 0,#173448,#0a101b 50%,#070b13);color:#ebf1f9;line-height:1.85}main{max-width:940px;padding:38px 22px 90px;margin:auto}nav{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}a{color:#7de8c7;text-underline-offset:4px}a:hover{color:white}.tag{color:#73ecca;letter-spacing:.17em;font-size:.77rem;font-weight:700;margin-top:60px}h1{font-size:clamp(2.3rem,6vw,4.2rem);line-height:1.23;margin:16px 0;letter-spacing:-.05em}h1 em{font-style:normal;color:#7de8c7}h2{color:#8fe9d0;line-height:1.3;margin-top:65px;font-size:1.65rem}h3{margin-top:30px}p,li{color:#cbd7e8}.lead{font-size:1.13rem;color:#b5c6d9}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:32px 0}.metric{padding:17px;background:#132338;border:1px solid #2a465b;border-radius:14px}.metric small{display:block;color:#9cacc4;font-size:.78rem}.metric b{display:block;color:#a1f6dd;font-size:1.6rem}.warn{border-left:4px solid #efc381;background:#28231d;padding:12px 18px}.warn p{margin:0;color:#f0dfbc}code{font-family:ui-monospace,Consolas,monospace}code:not(pre code){background:#1a2c41;border-radius:4px;padding:2px 5px;color:#b1ffdc}pre{overflow:auto;border-radius:14px;background:#101c2d;border:1px solid #2a4159;padding:18px;font-size:.91rem;line-height:1.65}.diagram{display:grid;grid-template-columns:1fr 5fr 1fr;gap:6px;margin:26px 0}.diagram div{border:1px solid #4b687a;border-radius:9px;background:#63e3ba;padding:13px 4px;text-align:center;color:#081b26;font-weight:700}.diagram div:nth-child(2){background:#182d42;color:#a9c3d4;border-style:dashed}table{border-collapse:collapse;width:100%}th,td{padding:12px 8px;border-bottom:1px solid #35485d;text-align:left}th{color:#a4f8da}footer{margin-top:70px;border-top:1px solid #32455a;padding-top:22px;color:#a5b6c9}@media(max-width:650px){.metrics{grid-template-columns:repeat(2,1fr)}h2{margin-top:45px}.diagram{font-size:.75rem}}
+.table-scroll{overflow-x:auto}.table-scroll table{min-width:420px}.concept{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:24px 0}.concept div{border:1px solid #2a465b;border-radius:12px;padding:16px;background:#132338;text-align:center}.concept b{color:#a1f6dd}.concept .shared{grid-column:1/-1;border-style:dashed}.concept small{color:#a9b9d0;display:block}</style></head><body><main><nav><a href="./">← 专题首页</a><a href="../">网站首页</a></nav><div class="tag">OBSERVING BASH INTERNALS / EP005 / EXEC AND FILE DESCRIPTORS</div><h1><code>exec</code> 的双重身份：<br><em>替换当前进程映像 vs 修改当前 Shell 的文件描述符</em></h1><p class="lead">“执行了一次 exec 脚本就意外退出，但在另一种写法里它却成了文件描述符的常驻管家？”——深入剖析 Linux <code>execve</code> 系统调用、Bash 内置命令分流机制与持久文件描述符管理。</p><p>2026-12-29 发布 · Bash 内部机制观察</p><h2>01 · 一个命令，两种截然不同的命运</h2>
+<p>在 Linux 和 Bash 的日常使用中，内置命令 <code>exec</code> 常常给开发者带来两种截然相反、甚至令人困惑的体验：</p>
+<p><strong>场景一：壮烈赴死，覆水难收</strong></p>
+<pre><code>$ cat test1.sh
+echo "准备运行 exec"
+exec date
+echo "这行语句永远不会被执行！"
+
+$ bash test1.sh
+准备运行 exec
+Tue Dec 29 09:00:00 UTC 2026
+# 脚本直接退出，最后一行 echo 彻底消失！</code></pre>
+<p>如果在登录终端（如 SSH 登录会话）中手抖输入了 <code>exec top</code>，当退出 <code>top</code> 的一瞬间，整个 SSH 终端窗口会<strong>直接闪退关闭</strong>，连返回 Bash 提示符的机会都没有！</p>
+<p><strong>场景二：润物无声，掌控全局</strong></p>
+<pre><code>$ cat test2.sh
+exec 3> /tmp/app.log
+echo "正在写入自定义描述符" >&3
+echo "主终端依然正常工作！"
+exec 3>&-
+
+$ bash test2.sh
+主终端依然正常工作！
+$ cat /tmp/app.log
+正在写入自定义描述符</code></pre>
+<p>在场景二中，同样以 <code>exec</code> 开头，Shell 却<strong>完全没有退出</strong>！它不仅继续执行了后续的所有脚本命令，还将一个自定义的文件描述符（fd 3）持久地挂载到了当前 Shell 进程中。</p>
+<p>为什么同一个 <code>exec</code> 命令，会有这样两副完全不同的面孔？它与 Linux 内核的底层机制究竟有着怎样的契约？</p>
+
+<h2>02 · 身份一：替换当前进程映像（Process Image Replacement）</h2>
+<p>要理解场景一，我们必须回到 Unix 进程创建的基础模型：</p>
+<p>在默认情况下，当你在 Shell 中执行一个外部命令（如 <code>ls</code>、<code>date</code>、<code>python</code>）时，Shell 遵循经典的 <strong>“派生-加载-等待”（Fork-Exec-Wait）</strong> 范式：</p>
+<ol>
+<li><strong><code>fork()</code> / <code>clone()</code>：</strong> 主 Shell 复制自身，生成一个拥有独立内存地址空间的子进程；</li>
+<li><strong><code>execve()</code>：</strong> 子进程调用 <code>execve</code> 系统调用，把自己的内存空间清空，替换为目标程序的代码段、数据段、堆和栈；</li>
+<li><strong><code>waitpid()</code>：</strong> 主 Shell 挂起等待子进程执行完毕，回收其退出状态，然后打印下一行提示符。</li>
+</ol>
+<p>而当用户显式输入 <code>exec command [args...]</code> 时，Bash 执行了一条关键捷径：<strong>它直接跳过了 <code>fork()</code> 步骤，直接在当前 Shell 进程自身调用 <code>execve()</code>！</strong></p>
+<div class="concept"><div><b>普通执行（带 fork）</b><small>Bash (PID 100) ──fork──&gt; 子进程 (PID 101)<br>子进程 execve("date")<br>Bash 等待子进程退出，Shell 依然存活</small></div><div><b>exec 执行（无 fork）</b><small>Bash (PID 100) ──直接调用──&gt; execve("date")<br>PID 100 自身映像被 date 覆盖！<br><b style="color:#efc381">date 退出时，整个 PID 100 进程随之销毁！</b></small></div></div>
+<p>从 Linux 内核视角看，调用 <code>execve</code> 成功后：</p>
+<ul>
+<li><strong>不可逆性：</strong> 原进程的指令、堆栈、变量全部被擦除。原 Bash 解释器在内存中已经<strong>荡然无存</strong>，内核根本不可能再“跳回”脚本执行下一行。</li>
+<li><strong>PID 保持不变：</strong> 目标程序直接继承原进程的 PID、PPID、用户凭据（UID/GID）、工作目录以及未设置 <code>FD_CLOEXEC</code> 的文件描述符。</li>
+</ul>
+
+<h2>03 · 实验验证：PID 不变性与零 fork 系统追踪</h2>
+<p>让我们在真实环境中设计两组可复现的实验，亲眼观察这一替换过程：</p>
+<h3>实验 A：验证 PID 的绝对不变</h3>
+<pre><code>bash -c '
+echo "Exec 前的进程 ID: $$ (BASHPID=$BASHPID)"
+exec sh -c '\''echo "Exec 后的进程 ID: $$ (BASHPID=$BASHPID)"'\''
+'</code></pre>
+<p>终端实测输出：</p>
+<pre><code>Exec 前的进程 ID: 3169 (BASHPID=3169)
+Exec 后的进程 ID: 3169 (BASHPID=3169)</code></pre>
+<p>前后输出的 <code>PID</code> 和 <code>BASHPID</code> 完全是同一个数字 <code>3169</code>！这雄辩地证明：进程没有新生，也没有派生，只是“旧躯体穿上了新衣服”。</p>
+
+<h3>实验 B：strace 追踪验证系统调用</h3>
+<p>我们使用 <code>strace</code> 跟踪进程派生与执行相关的系统调用：</p>
+<pre><code>strace -f -e trace=clone,clone3,fork,execve -- \
+  bash -c 'echo "before"; exec /bin/echo "after"'</code></pre>
+<p>Linux 环境下的实测内核调用轨迹：</p>
+<pre><code>execve("/usr/bin/bash", ["bash", "-c", "echo \"before\"; exec /bin/echo \"a"...], ...) = 0
+before
+execve("/bin/echo", ["/bin/echo", "after"], ...) = 0
+after
++++ exited with 0 +++</code></pre>
+<p>关注两个核心细节：</p>
+<ol>
+<li>日志中<strong>没有任何 <code>clone</code>、<code>clone3</code> 或 <code>fork</code> 系统调用</strong>；</li>
+<li>在打印出 <code>before</code> 之后，当前进程直接发起了 <code>execve("/bin/echo", ...)</code>，将 Bash 替换成了 <code>echo</code>，输出 <code>after</code> 后进程退出！</li>
+</ol>
+<div class="metrics"><div class="metric"><small>普通命令 fork 开销</small><b>存在 (clone)</b></div><div class="metric"><small>exec 执行 fork 开销</small><b>0 (零开销)</b></div><div class="metric"><small>进程 PID 变化</small><b>恒定不变</b></div><div class="metric"><small>脚本后续命令</small><b>永久失效</b></div></div>
+
+<h2>04 · 身份二：无命令参数时的持久文件描述符修改</h2>
+<p>现在，我们转向场景二：为什么在 <code>exec 3>file</code> 或 <code>exec >all.log 2>&1</code> 中，Bash 不会退出？</p>
+<p>这源于 POSIX 规范（IEEE Std 1003.1）对 <code>exec</code> 的特殊规定：</p>
+<blockquote><p>“If <strong>exec</strong> is specified without command or arguments, and any file descriptors are redirected, the redirection takes effect in the current shell environment.”<br>—— 若 exec <strong>没有指定命令和参数</strong>，且存在文件描述符重定向，则该重定向将在当前 Shell 环境中<strong>持久生效</strong>。</p></blockquote>
+
+<h3>为什么普通命令的重定向是临时的？</h3>
+<p>回顾 EP003 中我们对重定向的分析：当你在终端执行 <code>ls > out.txt</code> 时，Bash 为了保证执行完后标准输出仍能回到屏幕，必须在内核层面做极其繁琐的“借还操作”：</p>
+<ol>
+<li>调用 <code>fcntl(1, F_DUPFD, 10)</code>：在空闲的高位描述符（如 fd 10）上备份当前屏幕输出的 fd 1；</li>
+<li>将备份描述符标记为 <code>FD_CLOEXEC</code>；</li>
+<li>调用 <code>openat(...)</code> 打开 <code>out.txt</code>，并调用 <code>dup2(fd, 1)</code> 将标准输出指向该文件；</li>
+<li>运行 <code>ls</code>；</li>
+<li><strong>命令结束后，调用 <code>dup2(10, 1)</code> 将原标准输出还原，并调用 <code>close(10)</code> 关闭备份！</strong></li>
+</ol>
+
+<h3>无命令 exec 的本质：跳过恢复阶段的永久重定向</h3>
+<p>当 Bash 词法分析器解析到 <code>exec</code>，并且发现其后面<strong>没有伴随任何可执行程序名称或参数</strong>时，内部路由分支彻底改变：</p>
+<ul>
+<li>它<strong>根本不会调用 <code>execve</code></strong>（因此绝对不会清空进程或退出）；</li>
+<li>它直接为当前 Shell 进程执行重定向系统调用（<code>openat</code>、<code>dup2</code>、<code>close</code>）；</li>
+<li><strong>关键区别：它不会创建备份描述符，也不会在命令结束后执行还原！</strong></li>
+</ul>
+<p>这意味着修改被<strong>永久刻录</strong>在了当前 Shell 进程的文件描述符表（File Descriptor Table）中，直到你显式关闭或再次修改它。</p>
+
+<h2>05 · 实验验证：/proc/$$/fd 下的实时变化</h2>
+<p>在 Linux 中，<code>/proc/$$/fd/</code> 目录是观察当前进程文件描述符状态的最强透视镜。让我们来一次全流程的动态追踪：</p>
+<pre><code>bash -c '
+tmp=$(mktemp)
+
+echo "=== 1. 初始状态 ==="
+ls -l /proc/$$/fd
+
+# 持久打开自定义描述符 3，绑定到临时文件
+exec 3>"$tmp"
+
+echo "=== 2. 执行 exec 3> 之后 ==="
+ls -l /proc/$$/fd
+
+# 向描述符 3 写入数据
+echo "第一行日志数据" >&3
+echo "第二行日志数据" >&3
+
+# 关闭自定义描述符 3
+exec 3>&-
+
+echo "=== 3. 执行 exec 3>&- 关闭之后 ==="
+ls -l /proc/$$/fd
+
+echo "=== 验证文件内容 ==="
+cat "$tmp"
+rm -f "$tmp"
+'</code></pre>
+<p>实测终端输出截取：</p>
+<pre><code>=== 1. 初始状态 ===
+0 -> /dev/pts/1
+1 -> /dev/pts/1
+2 -> /dev/pts/1
+
+=== 2. 执行 exec 3> 之后 ===
+0 -> /dev/pts/1
+1 -> /dev/pts/1
+2 -> /dev/pts/1
+3 -> /tmp/tmp.a9f3oYCDaT
+
+=== 3. 执行 exec 3>&- 关闭之后 ===
+0 -> /dev/pts/1
+1 -> /dev/pts/1
+2 -> /dev/pts/1
+
+=== 验证文件内容 ===
+第一行日志数据
+第二行日志数据</code></pre>
+<p>现象一目了然：</p>
+<ul>
+<li><code>exec 3>"$tmp"</code> 执行后，当前 Shell 内部的描述符表第 3 项被成功填入，直接指向了临时文件；</li>
+<li>随后的多条 <code>echo ... >&3</code> 无需每次重新 open 文件，直接沿用打开文件描述（Open File Description），内核文件偏移量（offset）平滑累加；</li>
+<li><code>exec 3>&-</code>（关闭写入端）触发内核 <code>close(3)</code>，fd 3 随之从进程描述符表中被安全抹除。</li>
+</ul>
+
+<h2>06 · 深入高级实战：重定向的保存与优雅还原</h2>
+<p>很多开发者在写运维脚本时，希望将脚本中某一个函数或代码块的所有输出重定向到日志文件，随后再<strong>将输出恢复到控制台屏幕</strong>。结合我们掌握的机制，应当如何实现？</p>
+<p>我们可以利用一个自定义的文件描述符（例如 fd 5）作为备份“锚点”：</p>
+<pre><code>#!/usr/bin/env bash
+
+# 步骤 1：将当前的 stdout (fd 1) 备份到 fd 5
+exec 5>&1
+
+# 步骤 2：将 stdout 与 stderr 持久重定向到部署日志
+exec > /tmp/deploy.log 2>&1
+
+echo "这行输出会被记录到日志文件中"
+uptime
+ls -la /tmp/deploy.log
+
+# 步骤 3：把 stdout 从 fd 5 还原回来，并关闭临时备份的 fd 5
+exec 1>&5 5>&-
+
+echo "================================"
+echo "这行输出重新回到了终端屏幕上！"
+echo "================================"</code></pre>
+
+<h3>内核底层发生的系统调用全景图：</h3>
+<div class="table-scroll"><table><thead><tr><th>脚本语句</th><th>对应底层系统调用</th><th>内核发生的状态变化</th></tr></thead><tbody><tr><td><code>exec 5>&1</code></td><td><code>fcntl(1, F_DUPFD, 5) = 5</code></td><td>fd 5 成为 fd 1 的副本，指向同一个控制终端</td></tr><tr><td><code>exec > log 2>&1</code></td><td><code>openat("log", O_WRONLY|O_CREAT|O_TRUNC) = 3<br>dup2(3, 1)<br>dup2(1, 2)<br>close(3)</code></td><td>fd 1 和 fd 2 均被改写指向日志文件</td></tr><tr><td><code>exec 1>&5</code></td><td><code>dup2(5, 1)</code></td><td>fd 1 重新指向 fd 5 指向的控制终端</td></tr><tr><td><code>exec 5>&-</code></td><td><code>close(5)</code></td><td>释放临时备份描述符 5，保持描述符表干净</td></tr></tbody></table></div>
+
+<h2>07 · 陷阱防范：文件描述符泄漏与紧急自救</h2>
+
+<h3>陷阱一：未加保护的描述符跨进程泄漏</h3>
+<p>在 Linux 中，通过 <code>exec 3>file</code> 打开的自定义文件描述符，默认<strong>没有</strong>设置 <code>FD_CLOEXEC</code>（Close-on-Exec 标志）！</p>
+<p>这意味着什么？如果在同一个脚本后续启动了其他外部程序（如 Python、Node.js、子 Shell），这个描述符会被<strong>自动继承</strong>到所有子进程中！</p>
+<p>实测验证：</p>
+<pre><code>bash -c '
+exec 3>/tmp/leak.log
+python3 -c "import os; print(\"Python 子进程继承的 fd:\", os.listdir(\"/proc/self/fd\"))"
+exec 3>&-
+'
+# 输出结果：
+# Python 子进程继承的 fd: ['0', '1', '2', '3', '4']</code></pre>
+<p>可以看到，Python 子进程无意间拿到了 fd 3 的句柄。如果这是一个网络套接字或命名管道，可能会导致管道写端一直无法关闭，进而导致读取方死锁！</p>
+<div class="warn"><p><strong>最佳实践：</strong> 在较新的 Bash（4.1+）中，推荐使用大括号动态分配变量语法：<code>exec {log_fd}>/tmp/app.log</code>，并在不需要时务必及时调用 <code>exec {log_fd}>&-</code> 关闭。</p></div>
+
+<h3>陷阱二：手抖执行了 exec 1>&- 怎么办？</h3>
+<p>在交互式终端中，有时开发者误输入了 <code>exec 1>&-</code>（关闭了标准输出）。此时终端似乎“失声”了，任何输出命令都会报错：</p>
+<pre><code>$ exec 1>&-
+$ echo "hello"
+bash: echo: write error: Bad file descriptor</code></pre>
+<p><strong>自救绝技：</strong> 在当前会话直接敲入：</p>
+<pre><code>exec 1>/dev/tty</code></pre>
+<p>Bash 会调用 <code>open("/dev/tty", O_WRONLY)</code> 并 <code>dup2</code> 回到 fd 1，标准输出瞬间复活！</p>
+
+<h2>08 · 总结：两幅面孔的判断法则</h2>
+<p>要彻底分清 <code>exec</code> 的行为，只需要牢记一条极简的判别公式：</p>
+<div class="table-scroll"><table><thead><tr><th>形式</th><th>是否带命令/参数</th><th>内核行为</th><th>当前 Shell 命运</th><th>常见使用场景</th></tr></thead><tbody><tr><td><code>exec command [args]</code></td><td><strong>是</strong></td><td>跳过 fork，直接调用 <code>execve()</code></td><td><strong>立即销毁</strong>，由新命令替换</td><td>Docker 容器入口脚本、避免无谓进程占用、切换解释器</td></tr><tr><td><code>exec &lt;redirections&gt;</code></td><td><strong>否</strong></td><td>调用 <code>dup2()</code> / <code>close()</code> 调整描述符表</td><td><strong>继续存活</strong>，环境持久变更</td><td>批量脚本全局重定向、创建高频 I/O 专用通道、标准输出备份还原</td></tr></tbody></table></div>
+
+<div class="warn"><p><strong>课后思考：</strong> 在 Dockerfile 的 <code>ENTRYPOINT</code> 脚本末尾，为什么资深工程师几乎总是写 <code>exec "$@"</code> 而不是直接写 <code>"$@"</code>？如果不加 <code>exec</code>，容器在接收到 <code>docker stop</code>（即 <code>SIGTERM</code> 信号）时会出现什么问题？动手在你的 Linux 环境中思考并验证一下吧！</p></div>
+
+<footer><a href="./">← 返回 Observing Bash Internals</a><p>从实验现象到系统原理 · 可复现观察 · Bash 与 Linux 内核</p></footer></main></body></html>
