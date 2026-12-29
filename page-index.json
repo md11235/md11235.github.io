@@ -1,27 +1,34 @@
 {
   "schema": 1,
   "source": "git-last-commit",
-  "generated_at": "2026-12-28T09:08:06.972326+00:00",
-  "count": 79,
+  "generated_at": "2026-12-29T09:07:58.793461+00:00",
+  "count": 80,
   "pages": [
     {
       "title": "Observing Bash Internals",
       "url": "/observing-bash-internals/",
       "path": "observing-bash-internals/index.html",
-      "updated_at": "2026-12-28T17:07:53+08:00",
+      "updated_at": "2026-12-29T01:04:24Z",
       "category": "Linux / Systems"
     },
     {
-      "title": "EP004 · 管道与子 Shell：为什么 echo hello | read var 之后 $var 还是空的？ | Observing Bash Internals",
-      "url": "/observing-bash-internals/ep004.html",
-      "path": "observing-bash-internals/ep004.html",
-      "updated_at": "2026-12-28T17:07:53+08:00",
+      "title": "EP005 · exec 的双重身份：替换当前进程映像 vs 修改当前 Shell 的文件描述符 | Observing Bash Internals",
+      "url": "/observing-bash-internals/ep005.html",
+      "path": "observing-bash-internals/ep005.html",
+      "updated_at": "2026-12-29T01:04:24Z",
       "category": "Linux / Systems"
     },
     {
       "title": "Observing Bash Internals · 系列选题规划 (TODO)",
       "url": "/observing-bash-internals/TODO.html",
       "path": "observing-bash-internals/TODO.md",
+      "updated_at": "2026-12-29T01:04:24Z",
+      "category": "Linux / Systems"
+    },
+    {
+      "title": "EP004 · 管道与子 Shell：为什么 echo hello | read var 之后 $var 还是空的？ | Observing Bash Internals",
+      "url": "/observing-bash-internals/ep004.html",
+      "path": "observing-bash-internals/ep004.html",
       "updated_at": "2026-12-28T17:07:53+08:00",
       "category": "Linux / Systems"
     },
