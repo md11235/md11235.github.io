@@ -1,0 +1,148 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EP006 · 后台任务 &amp;、nohup 与 SIGHUP：终端关闭时后台进程为什么会死（或活着）？ | Observing Bash Internals</title><script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1276898543052062" crossorigin="anonymous"></script><style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,"Noto Sans SC",sans-serif}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 90% 0,#173448,#0a101b 50%,#070b13);color:#ebf1f9;line-height:1.85}main{max-width:940px;padding:38px 22px 90px;margin:auto}nav{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}a{color:#7de8c7;text-underline-offset:4px}a:hover{color:white}.tag{color:#73ecca;letter-spacing:.17em;font-size:.77rem;font-weight:700;margin-top:60px}h1{font-size:clamp(2.3rem,6vw,4.2rem);line-height:1.23;margin:16px 0;letter-spacing:-.05em}h1 em{font-style:normal;color:#7de8c7}h2{color:#8fe9d0;line-height:1.3;margin-top:65px;font-size:1.65rem}h3{margin-top:30px}p,li{color:#cbd7e8}.lead{font-size:1.13rem;color:#b5c6d9}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:32px 0}.metric{padding:17px;background:#132338;border:1px solid #2a465b;border-radius:14px}.metric small{display:block;color:#9cacc4;font-size:.78rem}.metric b{display:block;color:#a1f6dd;font-size:1.6rem}.warn{border-left:4px solid #efc381;background:#28231d;padding:12px 18px}.warn p{margin:0;color:#f0dfbc}code{font-family:ui-monospace,Consolas,monospace}code:not(pre code){background:#1a2c41;border-radius:4px;padding:2px 5px;color:#b1ffdc}pre{overflow:auto;border-radius:14px;background:#101c2d;border:1px solid #2a4159;padding:18px;font-size:.91rem;line-height:1.65}.diagram{display:grid;grid-template-columns:1fr 5fr 1fr;gap:6px;margin:26px 0}.diagram div{border:1px solid #4b687a;border-radius:9px;background:#63e3ba;padding:13px 4px;text-align:center;color:#081b26;font-weight:700}.diagram div:nth-child(2){background:#182d42;color:#a9c3d4;border-style:dashed}table{border-collapse:collapse;width:100%}th,td{padding:12px 8px;border-bottom:1px solid #35485d;text-align:left}th{color:#a4f8da}footer{margin-top:70px;border-top:1px solid #32455a;padding-top:22px;color:#a5b6c9}@media(max-width:650px){.metrics{grid-template-columns:repeat(2,1fr)}h2{margin-top:45px}.diagram{font-size:.75rem}}
+.table-scroll{overflow-x:auto}.table-scroll table{min-width:420px}.concept{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:24px 0}.concept div{border:1px solid #2a465b;border-radius:12px;padding:16px;background:#132338;text-align:center}.concept b{color:#a1f6dd}.concept .shared{grid-column:1/-1;border-style:dashed}.concept small{color:#a9b9d0;display:block}</style></head><body><main><nav><a href="./">← 专题首页</a><a href="../">网站首页</a></nav><div class="tag">OBSERVING BASH INTERNALS / EP006 / SIGHUP, JOBS AND SESSIONS</div><h1>后台任务 <code>&amp;</code>、<code>nohup</code> 与 <code>SIGHUP</code>：<br><em>终端关闭时后台进程为什么会死（或活着）？</em></h1><p class="lead">“明明在命令末尾加了 &amp; 放到后台运行，关掉 SSH 窗口后服务却瞬间蒸发；但有时输入 exit 优雅退出，进程又依然健在？”——从 Linux 会话（SID）、进程组（PGID）、控制终端行规程，到 Bash 作业管理表与 huponexit 开关的全景透视。</p><p>2026-12-30 发布 · Bash 内部机制观察</p><h2>01 · 经典的运维谜团：关掉终端，后台进程到底死不死？</h2>
+<p>在 Linux 运维与开发实践中，几乎每个人都遇到过以下这组看似玄学的“薛定谔后台进程”：</p>
+<p><strong>场景 A：突然断开或强关窗口，进程暴毙</strong></p>
+<p>你在远程服务器的 SSH 终端里启动了一个耗时任务：</p>
+<pre><code>$ python3 train_model.py &amp;
+[1] 14205
+$ # 此时网络波动 SSH 断连，或者你在图形界面直接点了终端窗口右上角的「X」...
+$ # 重新连接服务器：
+$ ps -ef | grep train_model.py
+$ # 没有任何进程！任务在窗口关闭的瞬间被彻底终结！</code></pre>
+
+<p><strong>场景 B：正常 exit 登出，进程却活着</strong></p>
+<p>同样的机器、同样的命令，你在启动后没有直接关窗口，而是老老实实输入了 <code>exit</code> 命令退出登录：</p>
+<pre><code>$ python3 train_model.py &amp;
+[1] 14890
+$ exit
+logout
+Connection to server closed.
+$ # 重新连接服务器检查：
+$ ps -ef | grep train_model.py
+user  14890      1  99 09:00 ?  00:05:20 python3 train_model.py
+$ # 进程竟然完好无损地活在系统里，PPID 变成了 1！</code></pre>
+
+<p>为什么同一个 <code>&amp;</code>，直接关窗口和敲 <code>exit</code> 会导致截然相反的命运？<code>nohup</code> 和 <code>disown</code> 到底对进程动了什么手术？决定进程生死的到底是谁——是 Linux 内核，还是 Bash 解释器？</p>
+
+<h2>02 · 必须厘清的内核概念：会话（SID）、进程组（PGID）与控制终端（TTY）</h2>
+<p>要彻底破除玄学，我们必须首先理解 Linux 内核管理多进程时建立的三个层次化结构：</p>
+<div class="table-scroll"><table><thead><tr><th>概念</th><th>内核标识</th><th>创建方式</th><th>核心职能</th></tr></thead><tbody><tr><td><strong>进程（Process）</strong></td><td><code>PID</code></td><td><code>fork()</code> / <code>clone()</code></td><td>基本的执行实体与资源分配单元</td></tr><tr><td><strong>进程组（Process Group）</strong></td><td><code>PGID</code></td><td><code>setpgid()</code></td><td>管理一条管道流水线或一个作业（Job），方便批量分发信号</td></tr><tr><td><strong>会话（Session）</strong></td><td><code>SID</code></td><td><code>setsid()</code></td><td>管理一个登录用户的整个生命周期，通常绑定一个控制终端</td></tr></tbody></table></div>
+
+<p>当我们通过 SSH 登录服务器或打开一个本地终端窗口时，操作系统会经历以下步骤：</p>
+<ol>
+<li>内核分配一个伪终端设备（PTY，例如 <code>/dev/pts/1</code>）；</li>
+<li>登录守护进程（如 <code>sshd</code>）为用户创建一个<strong>新的会话（Session）</strong>，并启动 Bash；</li>
+<li>当前 Bash 成为该会话的<strong>会话首领（Session Leader）</strong>，此时它的 <code>PID == PGID == SID</code>；</li>
+<li>该伪终端设备被注册为当前会话的<strong>控制终端（Controlling Terminal）</strong>。</li>
+</ol>
+
+<div class="concept"><div><b>控制终端 (/dev/pts/1)</b><small>绑定到唯一的会话 (SID 1000)</small></div><div><b>会话首领 Bash (PID 1000)</b><small>SID=1000, PGID=1000<br>负责作业控制与信号仲裁</small></div><div class="shared"><small>── 作业调度与进程组划分 ──</small><br><b>前台进程组（FG PGID）</b>：直接霸占终端，捕获 Ctrl+C (SIGINT)<br><b>后台进程组（BG PGID）</b>：<code>&amp;</code> 启动，在后台并发运行</div></div>
+
+<h2>03 · 实验透视：用 ps 透视真实的进程层级拓扑</h2>
+<p>在默认开启作业控制（<code>set -m</code>）的交互式 Bash 中，后台任务 <code>&amp;</code> 的内核视图是怎样的？我们通过 <code>ps</code> 打印出详细拓扑：</p>
+<pre><code>$ sleep 1000 &amp;
+[1] 4823
+
+$ ps -o pid,ppid,pgid,sid,stat,tname,comm -p $$ -p 4823
+    PID    PPID    PGID     SID STAT TTY      COMMAND
+   4814    4813    4814    4814 Ss   pts/1    bash
+   4823    4814    4823    4814 S    pts/1    sleep</code></pre>
+<p>观察这个输出中的关键字段：</p>
+<ul>
+<li><strong><code>SID</code>（会话 ID）：</strong> 两个进程的 <code>SID</code> 都是 <code>4814</code>，说明 <code>sleep</code> <strong>牢牢属于当前 Bash 所在的会话</strong>；</li>
+<li><strong><code>PGID</code>（进程组 ID）：</strong> <code>sleep</code> 的 PGID 是 <code>4823</code>（由 Bash 调用 <code>setpgid</code> 建立的独立进程组），而 Bash 的 PGID 是 <code>4814</code>；</li>
+<li><strong><code>TTY</code>（控制终端）：</strong> 两者依然共享同一个控制终端 <code>pts/1</code>；</li>
+<li><strong><code>STAT</code> 状态标志：</strong> Bash 是 <code>Ss</code>（<code>s</code> 表示它是会话首领 session leader），而 <code>sleep</code> 是 <code>S</code>（如果是前台命令，状态后会带 <code>+</code>，如 <code>S+</code>，表示属于前台进程组）。</li>
+</ul>
+<div class="warn"><p><strong>重要启示：</strong> 命令后加上 <code>&amp;</code>，只是告诉 Bash：<strong>“不要等待它结束，把它放到后台进程组，把终端控制权还给我”</strong>。它<strong>绝对没有脱离当前的会话（Session），也没有脱离当前的终端设备（TTY）！</strong></p></div>
+
+<h2>04 · 致命信使 SIGHUP：从拔掉电话线到关闭终端窗口</h2>
+<p>为什么信号名字叫 <code>SIGHUP</code>？</p>
+<p><code>HUP</code> 即 <strong>Hangup（挂断）</strong>。在早期的 Unix 时代，用户是通过电话线和调制解调器（Modem）拨号连接到大型主机的。当通信结束，或者用户“挂断电话”时，Modem 硬件检测到载波信号丢失（Data Carrier Detect, DCD 变低），内核串口驱动就会产生一个信号，通知主机上的所有关联进程：<strong>终端已挂断！</strong></p>
+<p>在现代系统中，虽然电话线消失了，但伪终端子系统（PTY subsystem）继承了这套经典协议：</p>
+<div class="diagram"><div>用户点击 X<br>或 SSH 断开</div><div>内核检测到 PTY 主端关闭<br>内核向 Session Leader (Bash) 发送 SIGHUP</div><div>Bash 收到<br>SIGHUP 信号</div></div>
+<p><strong>注意最核心的内核细节：</strong> 当终端断开时，Linux 内核**并不会自动去把该会话下的所有子进程全部杀一遍**！</p>
+<p>内核遵循的 POSIX 规则是：控制终端断开时，内核向该控制终端的**会话首领（Session Leader，即当前 Bash 进程）**发送 <code>SIGHUP</code> 信号。那么，后台进程到底是怎么死的？</p>
+
+<h2>05 · 作业表与广播链：Bash 收到 SIGHUP 时的级联清算</h2>
+<p>真正的“行刑官”，其实是 <strong>Bash 自身</strong>！</p>
+<p>Bash 在运行时，内部维护着一张<strong>作业管理表（Jobs Table）</strong>，你可以通过内置命令 <code>jobs</code> 查看这张表：</p>
+<pre><code>$ jobs -l
+[1]+  4823 Running                 sleep 1000 &amp;</code></pre>
+<p>Bash 为 <code>SIGHUP</code> 信号注册了专门的信号处理函数（Signal Handler）。一旦终端强制关闭，内核把 <code>SIGHUP</code> 送到 Bash 怀里，Bash 的处理逻辑如下：</p>
+<ol>
+<li>遍历当前 Shell 的内部 <code>jobs</code> 作业表；</li>
+<li>对表中的每一个作业，调用 <code>kill(-pgid, SIGHUP)</code>，将 <code>SIGHUP</code> 信号<strong>广播投递给该作业所在的整个进程组</strong>；</li>
+<li>如果作业处于暂停状态（Stopped），Bash 还会追加发送一个 <code>SIGCONT</code> 信号将其唤醒，确保它能被 SIGHUP 杀死；</li>
+<li>清理完成后，Bash 自身终止退出。</li>
+</ol>
+<p>由于普通的程序（包括 Python、Node.js、C 程序等）在默认情况下对 <code>SIGHUP</code> 的响应动作都是**立即终止进程（Term）**，因此在收到 Bash 转发的 <code>SIGHUP</code> 后，后台进程无一幸免，全部暴毙！</p>
+
+<h2>06 · exit 正常退出 vs 强制关闭终端：揭秘 huponexit 开关</h2>
+<p>现在，我们终于可以解开文章开头的终极大谜题：<strong>为什么有时敲 exit，后台进程却能活下来？</strong></p>
+<p>让我们在 Bash 终端中运行一条查询命令：</p>
+<pre><code>$ shopt huponexit
+huponexit      	off</code></pre>
+<p>Bash 有一个内置开关，叫做 <code>huponexit</code>（Hangup On Exit），而在 Bash 的默认配置中，这个选项是 <strong><code>off</code>（关闭）</strong> 的！</p>
+<p>这意味着两种退出终端的行为存在根本区别：</p>
+<div class="table-scroll"><table><thead><tr><th>退出方式</th><th>触发机制</th><th>huponexit=off（默认）</th><th>huponexit=on（开启）</th></tr></thead><tbody><tr><td><strong>强关窗口 / 网络断开</strong></td><td>PTY 挂断，内核主动向 Bash 发送 <code>SIGHUP</code> 信号</td><td>Bash 捕获 <code>SIGHUP</code>，<strong>强制广播杀死所有作业</strong></td><td>Bash 捕获 <code>SIGHUP</code>，<strong>强制广播杀死所有作业</strong></td></tr><tr><td><strong>输入 exit / Ctrl+D</strong></td><td>当前 Shell 正常接收退出指令，调用 <code>exit(0)</code></td><td>Bash <strong>不广播 SIGHUP</strong>，后台任务被 init (PID 1) 收养，<strong>存活</strong></td><td>Bash 遍历作业表，<strong>向所有后台作业发送 SIGHUP，全死</strong></td></tr></tbody></table></div>
+<p>如果你在脚本或终端中执行了 <code>shopt -s huponexit</code>，那么即使你体面地输入 <code>exit</code>，Bash 也会在临死前顺手把作业表里的后台进程一并送走。</p>
+
+<h2>07 · 绝地求生：nohup 与 disown 的底层差异</h2>
+<p>为了让后台进程在终端关闭后依然能够稳定运行，工程师们通常会使用 <code>nohup</code> 或 <code>disown</code>。它们都能救活进程，但其<strong>底层防身机制完全不同</strong>！</p>
+
+<h3>武器一：nohup —— 给进程穿上防弹衣（信号层免疫）</h3>
+<p><code>nohup</code>（No Hangup）是一个独立的系统二进制程序（通常在 <code>/usr/bin/nohup</code>）。我们通过 <code>strace</code> 跟踪 <code>nohup</code> 的系统调用：</p>
+<pre><code>$ strace -e trace=rt_sigaction nohup sleep 10
+rt_sigaction(SIGHUP, {sa_handler=SIG_IGN, ...}) = 0
+execve("/usr/bin/sleep", ["sleep", "10"], ...) = 0</code></pre>
+<p>底层真相瞬间明了：</p>
+<ol>
+<li><code>nohup</code> 在启动目标命令前，调用了 <code>sigaction</code>，将 <code>SIGHUP</code> 的信号处理方式修改为 <strong><code>SIG_IGN</code>（Ignore，忽略信号）</strong>；</li>
+<li>在随后调用 <code>execve</code> 启动目标命令时，根据 POSIX 规定，<strong>被忽略的信号处理方式会被新程序完整继承</strong>；</li>
+<li>因此，即使终端关闭、Bash 疯狂向作业表广播 <code>SIGHUP</code>，目标程序因为设置了 <code>SIG_IGN</code>，内核直接将该信号丢弃，进程毫发无伤！</li>
+</ol>
+
+<h3>武器二：disown —— 把进程从死刑名单中划掉（管理层除名）</h3>
+<p><code>disown</code> 则是 Bash 的<strong>内置命令（Built-in）</strong>。它<strong>根本不修改目标进程的任何信号处理函数</strong>！</p>
+<p>它的工作原理极其直白：</p>
+<pre><code>$ sleep 1000 &amp;
+[1] 5900
+$ disown %1   # 或者 disown 5900
+$ jobs
+$ # 作业表空空如也！</code></pre>
+<p><code>disown</code> 做的事情，仅仅是把该任务从 Bash 内部的 <code>jobs</code> 作业表中<strong>直接擦除</strong>：</p>
+<ul>
+<li>目标进程依然是普通的进程，对 <code>SIGHUP</code> 并没有免疫能力；</li>
+<li>但当终端关闭、Bash 收到 <code>SIGHUP</code> 准备大开杀戒时，Bash 拿着作业花名册挨个点名——花名册上根本没有 5900 这个任务！</li>
+<li>Bash 漏掉了它，随后 Bash 死亡，该进程被 <code>systemd</code>（PID 1）收养，从而幸运存活。</li>
+</ul>
+
+<div class="metrics"><div class="metric"><small>nohup 执行时机</small><b>启动命令前</b></div><div class="metric"><small>disown 执行时机</small><b>启动运行后</b></div><div class="metric"><small>SIGHUP 处理方式</small><b>SIG_IGN (免疫)</b></div><div class="metric"><small>Bash 作业表状态</small><b>除名 (无感知)</b></div></div>
+
+<div class="warn"><p><strong>实用技巧：</strong> 如果某个任务已经运行了很久，你才想起来忘记加 <code>nohup</code>，此时千万不要中断重新跑！直接在当前 Shell 输入 <code>disown -h %1</code>（<code>-h</code> 表示保留在 jobs 表中但标记为忽略挂断信号）或者直接 <code>disown %1</code>，就能安全地关闭终端走人！</p></div>
+
+<h2>08 · 隐形杀手：为什么忽略了 SIGHUP，进程依然可能崩溃？（EIO 与标准流解耦）</h2>
+<p>很多开发者发现：自己明明使用了 <code>nohup</code> 或者 <code>disown</code>，可关掉终端不久后，后台 Python 爬虫或日志打印程序还是莫名其妙死掉了！这又是为什么？</p>
+<p>这是因为他们忽视了进程与控制终端之间的<strong>文件描述符（fd 0, 1, 2）连接</strong>！</p>
+<p>当一个普通的后台命令 <code>python3 worker.py &amp;</code> 运行时，它的 <code>stdin (0)</code>、<code>stdout (1)</code>、<code>stderr (2)</code> 依然指向伪终端设备 <code>/dev/pts/1</code>：</p>
+<pre><code>$ ls -l /proc/4823/fd
+0 -> /dev/pts/1
+1 -> /dev/pts/1
+2 -> /dev/pts/1</code></pre>
+<p>当你把终端窗口强行关闭后，内核会彻底销毁 <code>/dev/pts/1</code> 对应的驱动端！此时：</p>
+<ul>
+<li><strong>读终端（fd 0）：</strong> 如果进程尝试从已经消失的终端 <code>read()</code> 输入，内核会向其发送 <code>SIGTTIN</code>，或者返回 EOF / 错误；</li>
+<li><strong>写终端（fd 1 / fd 2）：</strong> 当程序执行 <code>print()</code> 或 <code>write(1, ...)</code> 试图往已经不存在的终端刷数据时，内核直接返回 <strong><code>-EIO</code>（Input/output error，输入输出错误）</strong>！</li>
+</ul>
+<p>在 Python 等高级语言中，一旦 <code>sys.stdout.flush()</code> 遇到 <code>EIO</code>，会直接抛出未捕获的 <code>IOError: [Errno 5] Input/output error</code>，导致程序瞬间崩溃！</p>
+<p>这就是为什么 <code>nohup</code> 命令在默认情况下，会强制把标准输出重定向到当前目录下的 <code>nohup.out</code>，把标准输入重定向到 <code>/dev/null</code> 的根本原因！</p>
+
+<h2>09 · 总结与现代化服务管理思维</h2>
+<p>回顾整个机制，一张清单即可理顺后台任务的生存法则：</p>
+<div class="table-scroll"><table><thead><tr><th>方案</th><th>SIGHUP 处理</th><th>标准 I/O 状态</th><th>能防断网强关吗？</th><th>能防正常 exit 吗？</th></tr></thead><tbody><tr><td><code>cmd &amp;</code></td><td>默认（收到即死）</td><td>连着终端（终端销毁触发 EIO）</td><td>❌ 必死</td><td>✅ 可活（huponexit 默认为 off）</td></tr><tr><td><code>cmd &amp; + disown</code></td><td>默认（但被移出作业表）</td><td>仍连着终端（输出过多会 EIO 崩溃）</td><td>⚠️ 需确保无终端 I/O</td><td>✅ 可活</td></tr><tr><td><code>nohup cmd &amp;</code></td><td><strong>SIG_IGN</strong>（直接免疫）</td><td><strong>自动重定向至 nohup.out</strong></td><td>✅ 绝对存活</td><td>✅ 绝对存活</td></tr><tr><td><code>nohup cmd &gt;app.log 2&gt;&amp;1 &lt;/dev/null &amp;</code></td><td><strong>SIG_IGN</strong>（直接免疫）</td><td><strong>完全解耦，独立日志文件</strong></td><td>✅ <strong>最稳妥经典方案</strong></td><td>✅ <strong>最稳妥经典方案</strong></td></tr></tbody></table></div>
+
+<div class="warn"><p><strong>课后思考与现代方案：</strong> 随着 Linux 容器化与运维工具的演进，为什么在现代生产服务器上，我们更推荐使用 <code>systemd --user</code> 服务或 <code>tmux</code> / <code>screen</code> 会话，而不是在终端里裸跑 <code>nohup ... &amp;</code>？在多节点分布式集群中，孤儿进程（PPID=1）的监控和回收可能会带来哪些运维隐患？动手在你的服务器上思考并探索一下吧！</p></div>
+
+<footer><a href="./">← 返回 Observing Bash Internals</a><p>从实验现象到系统原理 · 可复现观察 · Bash 与 Linux 内核</p></footer></main></body></html>

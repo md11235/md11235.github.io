@@ -14,10 +14,10 @@
   - 关键词：`fork`、管道两端进程模型、`lastpipe` 选项、`shopt -s lastpipe`
 - [x] **EP005** · `exec` 的双重身份：替换当前进程映像 vs 修改当前 Shell 的文件描述符 (`ep005.html`)
   - 关键词：`execve`、无命令参数时的 `exec 3>file`、持久重定向与关闭描述符 `exec 3>&-`
+- [x] **EP006** · 后台任务 `&`、`nohup` 与 `SIGHUP`：终端关闭时后台进程为什么会死（或活着）？ (`ep006.html`)
+  - 关键词：进程组（PGID）、会话（SID）、控制终端、交互式 Shell 的 `huponexit`
 
 ## 选题池 (Backlog)
-- [ ] **EP006** · 后台任务 `&`、`nohup` 与 `SIGHUP`：终端关闭时后台进程为什么会死（或活着）？
-  - 关键词：进程组（PGID）、会话（SID）、控制终端、交互式 Shell 的 `huponexit`
 - [ ] **EP007** · `Ctrl+C` 到底发给了谁？前台进程组与 `SIGINT` 的传递路径
   - 关键词：TTY 行规程、`tcsetpgrp`、前台进程组、`wait` 与信号处理
 - [ ] **EP008** · 命令替换 `$(...)` 如何捕获输出？尾随换行符为什么总是被吞掉？
