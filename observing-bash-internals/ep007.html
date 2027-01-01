@@ -1,0 +1,180 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EP007 · Ctrl+C 到底发给了谁？前台进程组与 SIGINT 的传递路径 | Observing Bash Internals</title><script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1276898543052062" crossorigin="anonymous"></script><style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,"Noto Sans SC",sans-serif}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 90% 0,#173448,#0a101b 50%,#070b13);color:#ebf1f9;line-height:1.85}main{max-width:940px;padding:38px 22px 90px;margin:auto}nav{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}a{color:#7de8c7;text-underline-offset:4px}a:hover{color:white}.tag{color:#73ecca;letter-spacing:.17em;font-size:.77rem;font-weight:700;margin-top:60px}h1{font-size:clamp(2.3rem,6vw,4.2rem);line-height:1.23;margin:16px 0;letter-spacing:-.05em}h1 em{font-style:normal;color:#7de8c7}h2{color:#8fe9d0;line-height:1.3;margin-top:65px;font-size:1.65rem}h3{margin-top:30px}p,li{color:#cbd7e8}.lead{font-size:1.13rem;color:#b5c6d9}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:32px 0}.metric{padding:17px;background:#132338;border:1px solid #2a465b;border-radius:14px}.metric small{display:block;color:#9cacc4;font-size:.78rem}.metric b{display:block;color:#a1f6dd;font-size:1.6rem}.warn{border-left:4px solid #efc381;background:#28231d;padding:12px 18px}.warn p{margin:0;color:#f0dfbc}code{font-family:ui-monospace,Consolas,monospace}code:not(pre code){background:#1a2c41;border-radius:4px;padding:2px 5px;color:#b1ffdc}pre{overflow:auto;border-radius:14px;background:#101c2d;border:1px solid #2a4159;padding:18px;font-size:.91rem;line-height:1.65}.diagram{display:grid;grid-template-columns:1fr 5fr 1fr;gap:6px;margin:26px 0}.diagram div{border:1px solid #4b687a;border-radius:9px;background:#63e3ba;padding:13px 4px;text-align:center;color:#081b26;font-weight:700}.diagram div:nth-child(2){background:#182d42;color:#a9c3d4;border-style:dashed}table{border-collapse:collapse;width:100%}th,td{padding:12px 8px;border-bottom:1px solid #35485d;text-align:left}th{color:#a4f8da}footer{margin-top:70px;border-top:1px solid #32455a;padding-top:22px;color:#a5b6c9}@media(max-width:650px){.metrics{grid-template-columns:repeat(2,1fr)}h2{margin-top:45px}.diagram{font-size:.75rem}}
+.table-scroll{overflow-x:auto}.table-scroll table{min-width:420px}.concept{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:24px 0}.concept div{border:1px solid #2a465b;border-radius:12px;padding:16px;background:#132338;text-align:center}.concept b{color:#a1f6dd}.concept .shared{grid-column:1/-1;border-style:dashed}.concept small{color:#a9b9d0;display:block}</style></head><body><main><nav><a href="./">← 专题首页</a><a href="../">网站首页</a></nav><div class="tag">OBSERVING BASH INTERNALS / EP007 / TTY LINE DISCIPLINE, TCSETPGRP AND SIGINT</div><h1><code>Ctrl+C</code> 到底发给了谁？<br><em>前台进程组与 <code>SIGINT</code> 的传递路径</em></h1><p class="lead">“在终端敲下 Ctrl+C，前台耗时程序应声而倒。许多人下意识认为是 Shell 拦截了键盘输入并帮我们向子进程发送了信号。然而在内核底层，Bash 此时甚至正在沉睡——从 TTY 驱动行规程（Line Discipline）的字符劫持、tcsetpgrp 权杖移交，到 POSIX 协同退出机制（WCE Protocol）的完整图景。”</p><p>2027-01-01 发布 · Bash 内部机制观察</p><h2>01 · 直觉与真相的偏差：Shell 真的在替你发信号吗？</h2>
+<p>在日常使用 Linux 终端时，只要前台命令卡住或跑得太慢，我们最本能的肌肉记忆就是猛敲 <code>Ctrl+C</code>。命令随即中断，光标回到熟悉的提示符下。</p>
+<p>大多数开发者对这个过程的直觉认知是这样的：</p>
+<ol>
+<li>用户在键盘上敲了 <code>Ctrl+C</code>；</li>
+<li>终端模拟器接收到按键，把按键传给当前运行的 Shell（Bash）；</li>
+<li>Bash 发现用户想中断，于是调用 <code>kill(child_pid, SIGINT)</code>，把子进程杀掉并重新打印提示符。</li>
+</ol>
+<p><strong>但这完全是个美丽的误会！</strong></p>
+<p>只要做一个简单的内核等待状态观察，这个假想就会不攻自破：当你在前台运行一个耗时命令（比如 <code>sleep 100</code>）时，我们在另一个窗口观察当前 Bash 的系统调用状态：</p>
+<pre><code>$ ps -o pid,stat,wchan:20,comm -p &lt;BASH_PID&gt;
+    PID STAT WCHAN                COMMAND
+   4814 S    do_wait              bash</code></pre>
+<p>此时 Bash 处于睡眠状态（<code>STAT = S</code>），其内核等待通道是 <code>do_wait</code>（即正阻塞在 <code>wait4()</code> / <code>waitid()</code> 系统调用上），<strong>它根本没有在从终端读取任何输入字节！</strong></p>
+<p>既然 Bash 自身根本没在读键盘输入，那么是谁从键盘数据流中抽出了 <code>Ctrl+C</code>？是谁把它变成了 <code>SIGINT</code>（2 号中断信号）？这个信号又是精准投递给了谁？</p>
+
+<h2>02 · 核心中枢：TTY 驱动与行规程（Line Discipline）的物理学</h2>
+<p>要搞清楚 <code>Ctrl+C</code> 的传递路径，必须理解 Linux 字符设备子系统中的关键构件——<strong>TTY 行规程（Line Discipline）</strong>。</p>
+<p>当我们在图形界面的终端（如 GNOME Terminal、Alacritty、iTerm2）或通过 SSH 连接远程主机时，数据在物理硬件与进程之间的流动链路如下：</p>
+<div class="diagram"><div>键盘按键<br>发送 ASCII 0x03</div><div>PTY 主端 (Master) → PTY 从端 (Slave)<br>内核 TTY 行规程 (N_TTY) 截获 0x03</div><div>广播 SIGINT<br>至前台进程组</div></div>
+
+<p>在这条链路上，伪终端驱动在内核中分为两部分：Master（主端，被终端模拟器或 SSHD 打开）和 Slave（从端，例如 <code>/dev/pts/1</code>，被 Bash 和命令打开）。而连接主端与从端的，就是<strong>行规程（默认是 <code>N_TTY</code>）</strong>。</p>
+<p>行规程是内核驱动层与用户空间 <code>read()</code> 之间的协议处理器。它主要负责三件事：</p>
+<ul>
+<li><strong>规范模式编辑（Canonical Mode）：</strong> 缓冲输入行，处理退格键（Backspace / <code>^?</code>）、删行键（Kill / <code>^U</code>），直到敲回车（<code>\n</code>）才将整行数据交付给应用程序；</li>
+<li><strong>回显处理（ECHO）：</strong> 把用户输入的字符写回终端屏幕；</li>
+<li><strong>控制字符识别与信号生成（ISIG）：</strong> 持续扫描输入字节流中的特殊控制字符。</li>
+</ul>
+<p>我们可以使用 <code>stty -a</code> 打印当前终端行规程的配置：</p>
+<pre><code>$ stty -a
+speed 38400 baud; rows 40; columns 120; line = 0;
+intr = ^C; quit = ^\; erase = ^?; kill = ^U; eof = ^D; eol = &lt;undef&gt;;
+...
+isig icanon iexten echo echoe echok ...</code></pre>
+<p>注意其中的两个关键要素：</p>
+<ol>
+<li><code>intr = ^C</code>：定义了“产生中断信号的字符”是 ASCII 码中的 <code>0x03</code>（即 End of Text，键盘映射为 <code>Ctrl+C</code>）；</li>
+<li><code>isig</code>：表示开启特殊控制字符转换为信号的机制。</li>
+</ol>
+<p>当行规程从输入流中读取到 <code>0x03</code> 字节时，它**根本不会把这个字节放进 <code>read()</code> 缓冲区给应用程序读取**，而是当场将该字节拦截并丢弃，然后调用内核内部函数（如 <code>n_tty_receive_signal()</code>），向当前终端的**前台进程组（Foreground Process Group）**中的所有成员广播 <code>SIGINT</code> 信号！</p>
+
+<h2>03 · 权杖交接：Bash 与 <code>tcsetpgrp</code> 系统调用</h2>
+<p>这里引出了一个最关键的问题：内核行规程怎么知道“谁”是前台？如果终端里同时挂着 2 个后台任务和 1 个前台任务，为什么 <code>Ctrl+C</code> 不会把后台任务误杀？</p>
+<p>答案就在于 Linux 的<strong>前台进程组 ID（Terminal Foreground Process Group ID, <code>tpgid</code>）</strong>，以及 Bash 执行命令时的“权杖交接”机制。</p>
+<p>在 Linux 会话（Session）中，一个控制终端在任何单一时刻只能拥有<strong>至多一个前台进程组</strong>：</p>
+<div class="concept"><div><b>控制终端 (pts/X) 的内核结构体</b><small>tty-&gt;pgrp = 前台进程组 ID (tpgid)</small></div><div><b>当前前台进程组 (FG PGID)</b><small>独占终端读取权，接收 Ctrl+C / Ctrl+Z</small></div><div class="shared"><small>── 只有前台进程组才有资格接收行规程信号 ──</small><br>后台进程组若尝试读终端，会被内核发送 <code>SIGTTIN</code> 挂起；行规程触发的 <code>SIGINT</code> 只打向前台！</div></div>
+
+<p>当我们在交互式 Bash 提示符下键入 <code>sleep 100</code> 并回车时，Bash 内部执行了极其严密的系统调用步骤：</p>
+<ol>
+<li><strong>创建子进程：</strong> Bash 调用 <code>fork()</code> 产生子进程；</li>
+<li><strong>建立独立进程组：</strong> 子进程（以及 Bash）调用 <code>setpgid(child_pid, child_pid)</code>，为该命令建立一个独立的进程组，进程组 ID（PGID）等于该子进程的 PID；</li>
+<li><strong>移交终端权杖（关键步骤）：</strong> Bash 调用 <code>tcsetpgrp(0, child_pgid)</code>（底层对应系统调用 <code>ioctl(0, TIOCSPGRP, &amp;child_pgid)</code>），正式通知内核 TTY 驱动：“从现在起，前台进程组由该子进程接管！”；</li>
+<li><strong>挂起等待：</strong> Bash 调用 <code>waitpid(child_pid, &amp;status, WUNTRACED)</code> 进入睡眠等待；</li>
+<li><strong>收回权杖：</strong> 当子进程运行完毕或被信号杀死退出后，Bash 从 <code>waitpid</code> 中被唤醒，第一件事就是再次调用 <code>tcsetpgrp(0, bash_pgid)</code>，把终端前台控制权重新夺回自己手里！</li>
+</ol>
+
+<h2>04 · 实验复现：用 ps 透视 tpgid 与前台信号广播</h2>
+<p>让我们设计一个直观的实验，亲眼观察前台进程组与终端权杖的动态交接。</p>
+<p>在终端 1 中，我们运行一条由两个管道构成的命令（管道两端属于同一个作业，因此属于同一个进程组）：</p>
+<pre><code># 终端 1
+$ sleep 300 | cat</code></pre>
+<p>在终端 2 中，我们使用 <code>ps</code> 检查相关的进程拓扑，特别打印出 <code>pgid</code>（进程组 ID）和 <code>tpgid</code>（控制终端当前认定的前台进程组 ID）：</p>
+<pre><code># 终端 2
+$ ps -o pid,ppid,pgid,tpgid,stat,comm -t pts/1
+    PID    PPID    PGID   TPGID STAT COMMAND
+   4814    4813    4814    7891 Ss   bash
+   7891    4814    7891    7891 S+   sleep
+   7892    4814    7891    7891 S+   cat</code></pre>
+<p>这组数据揭示了震撼的底层细节：</p>
+<div class="metrics"><div class="metric"><small>Bash 的 PGID</small><b>4814</b></div><div class="metric"><small>sleep|cat 的 PGID</small><b>7891</b></div><div class="metric"><small>终端当前 TPGID</small><b>7891</b></div><div class="metric"><small>前台状态标志</small><b>S+ (含+)</b></div></div>
+<ul>
+<li><strong><code>TPGID = 7891</code>：</strong> 终端当前的前台进程组正是 <code>sleep</code> 和 <code>cat</code> 所在的进程组 <code>7891</code>，而不是 Bash（4814）；</li>
+<li><strong><code>STAT = S+</code>：</strong> 只有 <code>sleep</code> 和 <code>cat</code> 的状态带 <code>+</code>（表示属于前台进程组），Bash 的状态是 <code>Ss</code>（不是前台进程组成员）；</li>
+<li><strong>广播效应：</strong> 此时如果我们在终端 1 按下 <code>Ctrl+C</code>，TTY 行规程查找该终端的 <code>TPGID</code>，发现是 <code>7891</code>，内核立刻向 <code>PGID 7891</code> 下的所有进程（即 <code>sleep</code> 和 <code>cat</code>）同时投递 <code>SIGINT</code>！</li>
+<li>两个进程瞬间因未捕获 <code>SIGINT</code> 而同时暴毙，管道两端同时退出。</li>
+</ul>
+
+<div class="warn"><p><strong>对比后台任务：</strong> 如果你在命令末尾加上 <code>&amp;</code>（如 <code>sleep 300 &amp;</code>），Bash 在启动它后<strong>不会调用 <code>tcsetpgrp</code> 移交终端</strong>，终端的 <code>TPGID</code> 依然是 Bash 自身。你在终端敲 <code>Ctrl+C</code>，只会发给前台，后台的 <code>sleep 300</code> 毫发无损！</p></div>
+
+<h2>05 · 破除魔力：用 stty 偷换中断键</h2>
+<p>很多初学者以为 <code>Ctrl+C</code> 具有某种硬件级的“超能力”。其实不然，它只是 TTY 行规程里的一个配置变量。</p>
+<p>我们可以动手做个有趣的实验：把中断键改成其他按键（例如 <code>Ctrl+G</code>，ASCII 响铃字符）：</p>
+<pre><code>$ stty intr ^G
+$ sleep 100</code></pre>
+<p>此时在前台运行 <code>sleep 100</code> 时，你无论怎么按 <code>Ctrl+C</code>，命令都毫无反应！甚至屏幕上会打印出：</p>
+<pre><code>^C^C^C</code></pre>
+<p>因为在行规程看来，<code>0x03</code> 已经不再是中断字符，而是普通的输入数据；而当你按下一记 <code>Ctrl+G</code> 时，<code>sleep 100</code> 瞬间退出！</p>
+<pre><code># 实验结束后务必恢复默认配置：
+$ stty intr ^C</code></pre>
+<p>这个实验雄辩地证明：<code>Ctrl+C</code> 没有任何物理魔力，它只是内核行规程在读取终端输入流时的一个<strong>模式匹配触发器</strong>。</p>
+
+<h2>06 · 致命细节：Bash 到底有没有收到 SIGINT？（WCE 协同退出协议）</h2>
+<p>既然行规程是向子进程组（<code>TPGID = 7891</code>）广播 <code>SIGINT</code>，而 Bash 的 PGID 是 <code>4814</code>，那么一个显而易见的疑问浮出水面：</p>
+<p><strong>Bash 自身到底有没有收到 <code>SIGINT</code>？如果 Bash 没收到，为什么按 Ctrl+C 会打印换行，且多行脚本不会继续跑下去？</strong></p>
+
+<h3>场景一：交互式 Shell（开启作业控制，Job Control ON）</h3>
+<p>在平时使用的交互式终端里，Bash 开启了作业控制（<code>set -m</code>）。</p>
+<p>此时子进程有自己独立的进程组，Bash 将前台交出。<strong>Bash 自身不会收到来自行规程的 SIGINT 信号！</strong></p>
+<p>那么 Bash 是怎么知道用户按了 <code>Ctrl+C</code> 的？</p>
+<ol>
+<li>子进程被内核行规程的 <code>SIGINT</code> 杀死；</li>
+<li>Bash 的 <code>waitpid()</code> 阻塞调用返回，获取到子进程的退出状态（<code>status</code>）；</li>
+<li>Bash 使用 POSIX 宏 <code>WIFSIGNALED(status)</code> 检测到子进程是**被信号终止的**，并通过 <code>WTERMSIG(status)</code> 发现致死信号是 <code>SIGINT</code>（状态码为 <code>128 + 2 = 130</code>）；</li>
+<li>Bash 内部记录这个事实，向屏幕打印一个换行符，并重新展示提示符等待下一条命令。</li>
+</ol>
+
+<h3>场景二：Shell 脚本运行中（关闭作业控制，Job Control OFF）</h3>
+<p>考虑下面这个脚本 <code>batch.sh</code>：</p>
+<pre><code>#!/bin/bash
+echo "Step 1"
+sleep 10
+echo "Step 2"
+sleep 10
+echo "Step 3"</code></pre>
+<p>在默认情况下，执行脚本时 Bash 会关闭作业控制（<code>set +m</code>）。</p>
+<p>当作业控制关闭时，Bash 启动 <code>sleep 10</code> <strong>不会为它创建新的进程组，也不会调用 <code>tcsetpgrp</code>！</strong> 子进程直接继承 Bash 所在的进程组！</p>
+<p>此时，整个脚本的所有进程都在同一个前台进程组中！<strong>内核行规程发出的 <code>SIGINT</code> 会同时击中当前子进程和父 Shell（Bash 自身）！</strong></p>
+<p>那为什么 Bash 不会跟着 <code>sleep</code> 一起立即阵亡呢？这里涉及 POSIX 标准中至关重要的 **WCE（Wait and Cooperative Exit，等待并协同退出）协议**：</p>
+<div class="table-scroll"><table><thead><tr><th>环节</th><th>Bash (父进程) 的行为</th><th>子进程的行为</th></tr></thead><tbody><tr><td><strong>运行前台命令前</strong></td><td>安装专门的内部信号捕获器，暂不执行默认退出</td><td>继承默认信号动作（SIG_DFL）或自定义处理</td></tr><tr><td><strong>按下 Ctrl+C 瞬间</strong></td><td>行规程广播 SIGINT；Bash 捕获信号，记录“收到中断”，但<strong>挂起等待子进程结束</strong></td><td>子进程收到 SIGINT，默认立即死亡退出</td></tr><tr><td><strong>子进程死后</strong></td><td>Bash 的 <code>wait()</code> 返回，检查子进程死因是否确实是 SIGINT</td><td>-</td></tr><tr><td><strong>协同裁决 (WCE)</strong></td><td>如果子进程确实死于 SIGINT，Bash 认定“任务被中断”，<strong>终止脚本</strong>；<br>如果子进程捕获了 SIGINT 并没有死（如 vim），Bash <strong>忽略中断，继续执行脚本！</strong></td><td>-</td></tr></tbody></table></div>
+
+<h2>07 · 经典故障：为什么循环里的 Python 脚本按 Ctrl+C 停不下来？</h2>
+<p>几乎所有写过自动化脚本的工程师都踩过这个天坑：</p>
+<pre><code>while true; do
+    python3 worker.py
+done</code></pre>
+<p>你在终端里执行这个循环，中途想要停下来，疯狂按 <code>Ctrl+C</code>，结果屏幕上像打字机一样疯狂刷：</p>
+<pre><code>^CWorker finished.
+^CWorker finished.
+^CWorker finished.</code></pre>
+<p><strong>根本停不下来！</strong> 为什么按一次 <code>Ctrl+C</code> 只能杀死当前的 Python 进程，而 Bash 却执拗地继续开启下一个循环？</p>
+<p>罪魁祸首正是我们在第 06 节讲解的 <strong>WCE 协议与粗心的异常捕获</strong>！</p>
+<p>打开那个 <code>worker.py</code>，你会发现代码里往往写着：</p>
+<pre><code># 错误示范 1：笼统捕获 Exception 或 BaseException
+try:
+    do_heavy_work()
+except Exception:
+    pass
+
+# 错误示范 2：捕获 KeyboardInterrupt 但正常 exit(0)
+try:
+    do_heavy_work()
+except KeyboardInterrupt:
+    print("Worker interrupted, clean exit.")
+    sys.exit(0)  # &lt;--- 致命元凶！</code></pre>
+<p>分析其内核与 Shell 反应链：</p>
+<ol>
+<li>用户按下 <code>Ctrl+C</code>，内核向 Python 进程发送 <code>SIGINT</code>；</li>
+<li>Python 运行时将 <code>SIGINT</code> 转换为 <code>KeyboardInterrupt</code> 异常；</li>
+<li>Python 代码捕获了异常，执行了 <code>sys.exit(0)</code>——<strong>以状态码 0（成功）退出</strong>；</li>
+<li>父进程 Bash 的 <code>waitpid</code> 检查退出状态：发现子进程 <code>WIFSIGNALED</code> 为假（不是被信号异常终结的），而且退出码是 <code>0</code>；</li>
+<li>Bash 根据 WCE 规则断定：<strong>“前台程序已经体面地自行处理了事件，并没有因信号暴毙”</strong>；</li>
+<li>Bash 认为前台任务一切正常，于是 <code>while</code> 循环昂首挺胸地进入了下一轮迭代！</li>
+</ol>
+
+<div class="warn"><p><strong>标准解法：</strong> 在编写可能在 Shell 循环中被调用的程序时，如果要响应 <code>Ctrl+C</code> 退出，必须保证以 <strong><code>128 + SIGINT = 130</code></strong> 的状态码退出，或者在清理资源后重新恢复默认信号处理器并向自己发信号：</p>
+<pre><code>import os, signal, sys
+
+try:
+    do_heavy_work()
+except KeyboardInterrupt:
+    # 做法 A：直接以 130 退出
+    sys.exit(130)
+
+    # 做法 B：更地道的 POSIX 做法（自杀式信号透传）
+    # signal.signal(signal.SIGINT, signal.SIG_DFL)
+    # os.kill(os.getpid(), signal.SIGINT)</code></pre>
+<p>只有当退出码为 130 或子进程被信号杀死时，外层的 Shell 循环才能识别到中断意图，从而协同终止整条脚本流水线！</p>
+</div>
+
+<h2>08 · 总结与知识全景表</h2>
+<p>从物理按键到进程终止，<code>Ctrl+C</code> 的旅行路线图可以总结为如下全景表：</p>
+<div class="table-scroll"><table><thead><tr><th>处理层级</th><th>参与实体</th><th>核心动作</th><th>关键配置 / 系统调用</th></tr></thead><tbody><tr><td><strong>硬件与终端模拟器</strong></td><td>键盘 / X11 / Wayland / SSH</td><td>捕获按键映射为字节流 <code>0x03</code> 写入 PTY Master</td><td><code>write(master_fd, "\x03", 1)</code></td></tr><tr><td><strong>内核行规程层</strong></td><td>Line Discipline (<code>N_TTY</code>)</td><td>拦截 <code>0x03</code>，不放入读缓冲，向前台进程组广播 <code>SIGINT</code></td><td><code>stty intr</code>, <code>ISIG</code> 标志位</td></tr><tr><td><strong>进程组管理层</strong></td><td>Shell 与控制终端</td><td>维护 <code>TPGID</code>，前台后台切换时交接终端所有权</td><td><code>tcsetpgrp()</code>, <code>ioctl(TIOCSPGRP)</code></td></tr><tr><td><strong>命令执行层</strong></td><td>前台子进程 (如 sleep)</td><td>默认执行 <code>SIG_DFL</code> 终止进程，退出状态置为 <code>130</code></td><td><code>sigaction(SIGINT)</code></td></tr><tr><td><strong>流程裁决层</strong></td><td>父 Shell (Bash)</td><td>通过 <code>waitpid</code> 捕获退出状态，依照 WCE 协议决定是否终止脚本</td><td><code>WIFSIGNALED</code>, <code>WTERMSIG</code></td></tr></tbody></table></div>
+
+<div class="warn"><p><strong>课后思考题：</strong><br>
+1. 为什么用 <code>kill -9 &lt;PID&gt;</code> 可以强杀任何程序，但在终端里按 <code>Ctrl+C</code> 对某些卡死在 <code>D</code> 状态（不可中断休眠 Uninterruptible Sleep，如 NFS 故障）的进程却毫无反应？<br>
+2. 如果你在脚本中写了 <code>trap '' INT</code>（忽略 SIGINT），启动子进程后按 <code>Ctrl+C</code>，子进程会退出吗？父脚本会退出吗？不妨在你的 Linux 机器上亲手试一试！</p></div>
+
+<footer><a href="./">← 返回 Observing Bash Internals</a><p>从实验现象到系统原理 · 可复现观察 · Bash 与 Linux 内核</p></footer></main></body></html>
