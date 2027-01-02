@@ -1,0 +1,207 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EP008 · 命令替换 $(...) 如何捕获输出？尾随换行符为什么总是被吞掉？ | Observing Bash Internals</title><script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1276898543052062" crossorigin="anonymous"></script><style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,"Noto Sans SC",sans-serif}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 90% 0,#173448,#0a101b 50%,#070b13);color:#ebf1f9;line-height:1.85}main{max-width:940px;padding:38px 22px 90px;margin:auto}nav{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}a{color:#7de8c7;text-underline-offset:4px}a:hover{color:white}.tag{color:#73ecca;letter-spacing:.17em;font-size:.77rem;font-weight:700;margin-top:60px}h1{font-size:clamp(2.3rem,6vw,4.2rem);line-height:1.23;margin:16px 0;letter-spacing:-.05em}h1 em{font-style:normal;color:#7de8c7}h2{color:#8fe9d0;line-height:1.3;margin-top:65px;font-size:1.65rem}h3{margin-top:30px}p,li{color:#cbd7e8}.lead{font-size:1.13rem;color:#b5c6d9}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:32px 0}.metric{padding:17px;background:#132338;border:1px solid #2a465b;border-radius:14px}.metric small{display:block;color:#9cacc4;font-size:.78rem}.metric b{display:block;color:#a1f6dd;font-size:1.6rem}.warn{border-left:4px solid #efc381;background:#28231d;padding:12px 18px}.warn p{margin:0;color:#f0dfbc}code{font-family:ui-monospace,Consolas,monospace}code:not(pre code){background:#1a2c41;border-radius:4px;padding:2px 5px;color:#b1ffdc}pre{overflow:auto;border-radius:14px;background:#101c2d;border:1px solid #2a4159;padding:18px;font-size:.91rem;line-height:1.65}.diagram{display:grid;grid-template-columns:1fr 5fr 1fr;gap:6px;margin:26px 0}.diagram div{border:1px solid #4b687a;border-radius:9px;background:#63e3ba;padding:13px 4px;text-align:center;color:#081b26;font-weight:700}.diagram div:nth-child(2){background:#182d42;color:#a9c3d4;border-style:dashed}table{border-collapse:collapse;width:100%}th,td{padding:12px 8px;border-bottom:1px solid #35485d;text-align:left}th{color:#a4f8da}footer{margin-top:70px;border-top:1px solid #32455a;padding-top:22px;color:#a5b6c9}@media(max-width:650px){.metrics{grid-template-columns:repeat(2,1fr)}h2{margin-top:45px}.diagram{font-size:.75rem}}
+.table-scroll{overflow-x:auto}.table-scroll table{min-width:420px}.concept{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:24px 0}.concept div{border:1px solid #2a465b;border-radius:12px;padding:16px;background:#132338;text-align:center}.concept b{color:#a1f6dd}.concept .shared{grid-column:1/-1;border-style:dashed}.concept small{color:#a9b9d0;display:block}
+</style></head><body><main><nav><a href="./">← 专题首页</a><a href="../">网站首页</a></nav><div class="tag">OBSERVING BASH INTERNALS / EP008 / COMMAND SUBSTITUTION, PIPES AND NEWLINE STRIPPING</div><h1>命令替换 <code>$(...)</code> 如何捕获输出？<br><em>尾随换行符为什么总是被吞掉？</em></h1><p class="lead">“在 Bash 脚本中，命令替换 <code>$(cmd)</code> 无处不在。但许多人未曾深究：Shell 是如何跨越进程边界捕获子命令标准输出的？为什么文本末尾无论有多少个换行符都会被无情抹去？更可怕的是，当子 Shell 启动后台进程时，为什么命令替换可能会陷入诡异的‘假死’悬挂？”</p><p>2027-01-02 发布 · Bash 内部机制观察</p>
+
+<h2>01 · 现象引入：消失的尾随换行</h2>
+<p>在编写 Shell 脚本时，你一定写过类似这样的代码：</p>
+<pre><code># 尝试捕获带有三个末尾换行的输出
+output=$(printf "line1\nline2\n\n\n")
+
+# 观察捕获到的内容
+printf '%s' "$output" | od -c</code></pre>
+<p>在 Linux 终端执行上述命令，<code>od -c</code> 打印出的结果令人玩味：</p>
+<pre><code>0000000   l   i   n   e   1  \n   l   i   n   e   2
+0000013</code></pre>
+<p>注意看：<code>line1</code> 与 <code>line2</code> 中间的 <code>\n</code> 被完整保留了下来，但是 <code>line2</code> 后面的 <strong>整整 3 个 <code>\n</code> 全部蒸发了</strong>！</p>
+<p>无论你在末尾输出 1 个、3 个还是 100 个 <code>\n</code>，通过 <code>$(...)</code> 赋值给变量后，末尾的换行符都会被一个不剩地削得干干净净。这到底是 Bash 的一个偶发 Bug，还是有意为之的设计？在底层，命令替换又是如何跨进程收集到这些输出字节的？</p>
+
+<h2>02 · 内核视角：命令替换的底层进程模型与管道装配</h2>
+<p>许多开发者潜意识里认为 <code>$(cmd)</code> 只是当前 Shell 解释器做的一次简单的内存函数调用。然而在 Linux 内核层面，每一次标准的命令替换都是一次<strong>货真价实的进程复制与 IPC 管道通信</strong>。</p>
+<p>当 Bash 遇到 <code>output=$(cmd)</code> 语法时，它在背后完成了精密的系统级装配：</p>
+<div class="diagram"><div>子进程 (Subshell)<br>stdout 重定向到写端</div><div>Linux 内核匿名管道<br>pipe2([read_fd, write_fd])</div><div>父进程 (Bash)<br>从 read_fd 循环 read()</div></div>
+
+<p>装配过程遵循严苛的时序：</p>
+<ol>
+<li><strong>创建匿名管道：</strong> 父 Bash 调用 <code>pipe2(pipefds, 0)</code>，内核分配读端描述符（如 fd 3）和写端描述符（如 fd 4）；</li>
+<li><strong>分叉子进程：</strong> 父 Bash 调用 <code>clone()</code> 或 <code>fork()</code> 创建子 Shell 进程；</li>
+<li><strong>子进程重定向：</strong> 在子进程内部，调用 <code>dup2(4, 1)</code> 将管道写端绑定为标准输出（fd 1），并关闭原有的 fd 4 和读端 fd 3；</li>
+<li><strong>父进程单向读取：</strong> 父 Bash 立即关闭自己持有的写端 <code>close(4)</code>，然后进入一个阻塞式的 <code>read(3, buffer, size)</code> 循环，将管道数据逐步搬运到用户空间动态扩容的堆内存缓冲区；</li>
+<li><strong>遇到 EOF 结束：</strong> 当子进程退出且所有写端关闭后，父 Bash 的 <code>read()</code> 返回 0（EOF）；</li>
+<li><strong>收割子进程：</strong> 父 Bash 调用 <code>wait4()</code> 收割子进程的退出状态，关闭读端 <code>close(3)</code>，最后执行字符串裁剪并赋值给变量。</li>
+</ol>
+
+<div class="metrics"><div class="metric"><small>IPC 通道</small><b>pipe2</b></div><div class="metric"><small>执行上下文</small><b>Subshell</b></div><div class="metric"><small>读取终结条件</small><b>EOF (0 Byte)</b></div><div class="metric"><small>尾部字符裁剪</small><b>All Trailing \n</b></div></div>
+
+<h2>03 · 现场实录：用 strace 逐行透视系统调用时序</h2>
+<p>口说无凭，我们借助 <code>strace</code> 追踪一次真实的命令替换调用：</p>
+<pre><code>$ strace -f -e trace=pipe2,clone,dup2,close,read,write,wait4 \
+    bash -c 'x=$(printf "hello\nworld\n\n")'</code></pre>
+<p>终端捕获到的完整内核调用轨迹如下：</p>
+<pre><code># 1. 父进程创建管道，分配描述符 3(读) 和 4(写)
+[pid  6032] pipe2([3, 4], 0) = 0
+
+# 2. 分叉出子进程 6033
+[pid  6032] clone(child_stack=NULL, flags=...|SIGCHLD, ...) = 6033
+
+# 3. 父进程立即关闭自己持有的管道写端 4
+[pid  6032] close(4) = 0
+
+# 4. 子进程将写端 4 dup 到标准输出 1，并关闭 4 和 3
+[pid  6033] dup2(4, 1) = 1
+[pid  6033] close(4) = 0
+[pid  6033] close(3) = 0
+
+# 5. 子进程向标准输出 (即管道写端) 写入数据
+[pid  6033] write(1, "hello\n", 6) = 6
+[pid  6033] write(1, "world\n", 6) = 6
+[pid  6033] write(1, "\n", 1) = 1
+
+# 6. 父进程从管道读端 3 分批读取数据到缓冲区
+[pid  6032] read(3, "hello\n", 4096) = 6
+[pid  6032] read(3, "world\n", 4096) = 6
+[pid  6032] read(3, "\n", 4096) = 1
+
+# 7. 子进程退出，所有指向写端的文件描述符彻底关闭
+[pid  6033] +++ exited with 0 +++
+--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=6033, si_status=0} ---
+
+# 8. 父进程再次 read，内核返回 0 (EOF)，父进程收割子进程并关闭读端 3
+[pid  6032] read(3, "", 4096) = 0
+[pid  6032] wait4(-1, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], WNOHANG, NULL) = 6033
+[pid  6032] close(3) = 0</code></pre>
+
+<p>追踪日志清晰展示了内核的流式传输过程：子进程 <code>write</code> 的内容完完整整地被父进程 <code>read</code> 进了内存缓冲区。这意味着：<strong>在内核层面，没有任何字节被丢弃！</strong></p>
+
+<h2>04 · 破案时刻：尾随换行符到底死在哪里？</h2>
+<p>既然内核管道忠实地递送了所有 <code>\n</code>，那么这几个尾随换行符到底是在哪一步被抹杀的？</p>
+<p>答案在 Bash 的源码实现中。在 GNU Bash 的 <code>subst.c</code> 文件中，负责从管道读取命令替换输出的核心函数是 <code>read_comsub()</code>。我们来看它的核心处理逻辑（简化自 Bash 官方源码）：</p>
+
+<pre><code>/* 摘自 GNU Bash subst.c -> read_comsub() */
+char *
+read_comsub (int fd, int quoted, int flags, int *rflag)
+{
+  char *istring;
+  size_t istring_index, istring_size;
+  ...
+  /* 循环调用 read(fd, ...) 将数据填充至 istring 缓冲区 */
+  while (1)
+    {
+      ...
+    }
+
+  /* 核心破案点：读取到 EOF 后，从缓冲区末尾向前倒退裁剪！ */
+  while (istring_index > 0 && istring[istring_index - 1] == '\n')
+    istring[--istring_index] = '\0';
+
+  return istring;
+}</code></pre>
+
+<p>真相大白！在读取到管道 EOF 之后，Bash 并没有把原始字符串直接返回，而是执行了一个优雅而无情的 <code>while</code> 循环：从字符串最后一个字符开始向前倒退扫描，只要当前字符是 <code>'\n'</code>，就直接将其覆写为 <code>'\0'</code> 并缩减长度！直到碰上第一个非 <code>'\n'</code> 字符（或者退到字符串开头）才戛然而止。</p>
+
+<h3>为什么 POSIX 标准要强行规定这种行为？</h3>
+<p>这并非 Bash 独创的奇葩设定，而是 <strong>POSIX 标准（Shell &amp; Utilities §2.6.3 Command Substitution）</strong> 的明确要求：</p>
+<blockquote><p>“The shell shall expand the command substitution by executing command in a subshell environment and replacing the command substitution with the standard output of the command, <strong>removing sequences of one or more &lt;newline&gt; characters from the end of the substitution</strong>. Embedded &lt;newline&gt; characters before the end of the output shall not be removed...”</p></blockquote>
+
+<p>为什么 Unix 与 POSIX 要做出这样的决策？这源自极其深刻的工程实用主义哲学：</p>
+<ul>
+<li><strong>行驱动工具链的产物：</strong> Unix 工具哲学提倡以行（Line）为基本单元。几乎所有标准命令行工具（如 <code>pwd</code>、<code>whoami</code>、<code>date</code>、<code>hostname</code>）输出的信息末尾都天然带有换行符 <code>\n</code>；</li>
+<li><strong>避免灾难性的路径与命令断行：</strong> 假设命令替换不裁剪末尾换行，当你在脚本里写：
+<pre><code>current_dir=$(pwd)
+cd "$current_dir/backup"</code></pre>
+如果 <code>$(pwd)</code> 带着 <code>\n</code>，那么拼出来的路径实际上是 <code>/home/user\n/backup</code>，所有的文件系统操作都会因为非法换行而报错崩溃！</li>
+<li>同理，<code>echo "Hello $(whoami)!"</code> 也会变成断成两行的滑稽输出。如果默认不裁剪，全世界 99.9% 的 Shell 脚本在每次写反引号或 <code>$(...)</code> 时，都必须手动管道接一个 <code>tr -d '\n'</code>。因此，POSIX 将“抹去末尾换行”变成了官方规范。</li>
+</ul>
+
+<h2>05 · 隐藏陷阱 1：Windows CRLF 与幽灵光标（\r 的幸存）</h2>
+<p>POSIX 的规定与 Bash 的实现都非常机械：它们<strong>只检测并裁剪 <code>\n</code>（0x0A），对 <code>\r</code>（Carriage Return, 0x0D）只字不提！</strong></p>
+<p>这在跨平台开发中催生了无数令人崩溃的“幽灵故障”：</p>
+<pre><code># 模拟读取 Windows 格式换行 (CRLF: \r\n) 的输出
+val=$(printf "hello_world\r\n")
+
+# 查看被裁剪后的结果
+printf '%s' "$val" | od -c</code></pre>
+<p>输出结果是：</p>
+<pre><code>0000000   h   e   l   l   o   _   w   o   r   l   d  \r
+0000014</code></pre>
+<p>末尾的 <code>\n</code> 确实被裁掉了，但 <strong><code>\r</code> 依然坚挺地存活在字符串末尾！</strong></p>
+<p>此时如果你把这个变量拼接并打印到终端屏幕：</p>
+<pre><code>echo "${val}_DONE"
+# 屏幕实际显示：_DONE_world  (或者光标混乱覆盖前面的字符！)</code></pre>
+<p>因为 <code>\r</code> 会强制让终端光标跳回当前行的行首，随后的 <code>_DONE</code> 直接把开头的 <code>hello</code> 覆盖掉了！排查此类问题时，切记使用 <code>od -c</code> 或 <code>cat -A</code> 揪出潜伏在末尾的 <code>\r</code>。</p>
+
+<h2>06 · 隐藏陷阱 2：空字节（NUL \0）的静默抹杀</h2>
+<p>除了换行符，命令替换对二进制数据也极度不友好。</p>
+<p>在 Linux 内核中，管道是八位清洁的（8-bit clean），管道可以传输任何二进制流（包括 <code>\0</code> 字节）。但 Bash 本身是用 C 语言编写的，其内部变量都是用以空字符结尾的 C 字符串（<code>char *</code>）存储的。</p>
+<p>如果子命令输出了 <code>\0</code> 字节，Bash 无法将其纳入变量中。我们做一个实验：</p>
+<pre><code>$ x=$(printf "alpha\0beta")
+bash: warning: command substitution: ignored null byte in input
+
+$ echo "$x"
+alphabeta</code></pre>
+<p>Bash 会直接打印警告 <code>warning: command substitution: ignored null byte in input</code>，并强行将所有的 <code>\0</code> 剔除，导致数据损坏。因此：<strong>切勿使用 Bash 命令替换来捕获二进制或文件散列等原始字节数据！</strong></p>
+
+<h2>07 · 致命死锁：管道挂起与后台进程描述符泄漏</h2>
+<p>如果说裁剪换行只是设计取舍，那么下面这个场景则是足以引发线上故障的致命隐患：</p>
+<pre><code>#!/bin/bash
+echo "Start: $(date +%T)"
+
+# 外部命令替换：内部启动了一个长时间运行的后台 sleep
+result=$(
+    (sleep 10 &)
+    echo "fast response"
+)
+
+echo "Result: $result"
+echo "End: $(date +%T)"</code></pre>
+<p>运行这段脚本，直觉上内部的 <code>echo "fast response"</code> 瞬间完成，后台任务 <code>sleep 10 &amp;</code> 在后台跑，命令替换应该毫秒级返回才对。然而实际运行结果是：</p>
+<pre><code>Start: 01:00:00
+... (整整卡住静止了 10 秒钟！) ...
+Result: fast response
+End: 01:00:10</code></pre>
+
+<p><strong>整整阻塞了 10 秒！为什么子 Shell 明明已经跑完了，命令替换却死死卡住？</strong></p>
+<p>结合我们在第 02 节分析的内核管道装配原理，答案昭然若揭：</p>
+<div class="concept"><div><b>命令替换的退出裁决点</b><small>父 Bash 依赖 read() 返回 0 (EOF)</small></div><div><b>Linux 管道的 EOF 条件</b><small>全系统范围内，没有任何进程持有该管道的写端描述符</small></div><div class="shared"><small>── 泄漏的文件描述符阻断了 EOF ──</small><br>子 Shell 在执行 <code>(sleep 10 &amp;)</code> 时，fork 出的 sleep 进程无差别继承了子 Shell 的所有文件描述符——包括已经定向到管道写端的 fd 1！子 Shell 虽死，sleep 依然活着且握着写端，管道永远不会产生 EOF！</div></div>
+
+<p>因为子 Shell 中的 <code>sleep 10</code> 继承了标准输出（即管道的写端），即使子 Shell 自身已经结束，内核看到这根管道依然有一个活着的写者（<code>sleep</code> 进程）。父 Bash 的 <code>read()</code> 调用就会一直阻塞在内核中，直到 10 秒后 <code>sleep</code> 退出、最后一把写端钥匙被归还，<code>read()</code> 才终于读到 EOF！</p>
+
+<div class="warn"><p><strong>标准解法：</strong> 在命令替换内部启动后台守护进程或异步任务时，<strong>必须显式重定向或关闭其标准输出与错误输出</strong>，切断管道描述符的继承纽带：</p>
+<pre><code>result=$(
+    (sleep 10 >/dev/null 2>&amp;1 &)
+    echo "fast response"
+)
+# 此时瞬间返回，毫秒级完成！</code></pre>
+</div>
+
+<h2>08 · 实战秘笈：如何安全、完整地保留尾随换行符？</h2>
+<p>如果在某些特殊场景（如读取格式敏感的配置文件、多行文本差分）中，我们<strong>必须一字不差地保留命令末尾的所有换行符</strong>，该怎么办？</p>
+
+<h3>技巧 A：哨兵字符法（Sentinel Character Pattern）</h3>
+<p>这是在纯 POSIX Shell 环境中最经典、最高效的工程技巧：</p>
+<pre><code># 巧妙在末尾拼接一个非换行字符（如 'x' 或 '_'）
+raw_val=$(some_command; ret=$?; printf 'x'; exit "$ret")
+cmd_status=$?
+
+# 利用 Bash 的参数扩展 ${var%pattern} 剥除最后的单字符
+val=${raw_val%x}</code></pre>
+<p><strong>原理剖析：</strong><br>
+因为我们在命令输出的最末端强行输出了一个 <code>'x'</code>，在 Bash 的 <code>read_comsub()</code> 扫描末尾时，它碰到的第一个字符是 <code>'x'</code> 而不是 <code>'\n'</code>，因此倒退裁剪循环 <code>while (istring[istring_index - 1] == '\n')</code> <strong>一次都不会执行</strong>！原始命令末尾的所有 <code>\n</code> 全都被完好无损地保存在变量中。随后，我们在用户空间用 <code>${raw_val%x}</code> 仅切除最后的哨兵 <code>x</code>，完美达成 100% 原始复原！</p>
+
+<h3>技巧 B：使用 mapfile / readarray（Bash 4.0+）</h3>
+<p>如果输出内容是多行数组，可以使用 Bash 内建的 <code>mapfile</code>：</p>
+<pre><code># 不使用命令替换，直接通过管道或重定向喂给 mapfile
+mapfile -t lines &lt; &lt;(printf "line1\nline2\n\n\n")
+
+# lines 数组将准确保留所有空行元素，不受 command substitution 裁剪干扰</code></pre>
+
+<h2>09 · 知识全景图与思考题</h2>
+<p>我们将 Bash 中几种常见的命令捕获与通信方式做个横向技术比对：</p>
+
+<div class="table-scroll"><table><thead><tr><th>机制</th><th>语法</th><th>内核通信机制</th><th>返回值给父 Shell</th><th>是否裁剪尾随 \n</th></tr></thead><tbody><tr><td><strong>命令替换</strong></td><td><code>$(cmd)</code></td><td>匿名管道 (<code>pipe2</code>)</td><td>命令标准输出的字符串</td><td><strong>是（裁剪所有）</strong></td></tr><tr><td><strong>进程替换</strong></td><td><code>&lt;(cmd)</code></td><td>匿名管道或命名管道 (FIFO)</td><td>文件路径（如 <code>/dev/fd/63</code>）</td><td><strong>否（按字节流自行 read）</strong></td></tr><tr><td><strong>反引号替换</strong></td><td><code>`cmd`</code></td><td>匿名管道 (<code>pipe2</code>)</td><td>字符串（旧式语法，转义繁琐）</td><td><strong>是（裁剪所有）</strong></td></tr><tr><td><strong>值替换 (Bash 5.3+)</strong></td><td><code>${ cmd; }</code></td><td>内部共享缓冲区 / 管道</td><td>标准输出字符串（避免某些子 Shell 开销）</td><td><strong>是（遵循 POSIX）</strong></td></tr></tbody></table></div>
+
+<div class="warn"><p><strong>课后思考题：</strong><br>
+1. 如果子命令向<strong>标准错误（stderr, fd 2）</strong>输出了带有换行符的内容，<code>x=$(cmd 2&gt;&amp;1)</code> 会同时裁剪标准错误的尾随换行吗？<br>
+2. 如果你在脚本中写了 <code>val=$(cat &lt; /dev/null)</code>，Bash 会创建管道和子进程吗？对于空输入，内存缓冲区是如何分配与处理的？不妨用 <code>strace</code> 亲手检验一下你的判断！</p></div>
+
+<footer><a href="./">← 返回 Observing Bash Internals</a><p>从实验现象到系统原理 · 可复现观察 · Bash 与 Linux 内核</p></footer></main></body></html>
